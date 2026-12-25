@@ -382,3 +382,29 @@ A large round of fixes from a full review of the project. Numbers and prices tha
 - `web-ext` is pinned in the release and maintenance workflows.
 
 **Full Changelog**: https://github.com/ja-ortiz-uniandes/metric-glance/compare/v0.48.3...v0.49.0
+
+## v0.49.1
+
+The add-on now does less work on the pages you visit. What gets converted, and what data is collected, has not changed.
+
+### Faster pages
+
+- Pages full of prices convert faster. v0.49.0 had made them slower: it checked where digits sit on screen after every change to the page, which made the browser lay the page out again each time. All the checks now come first. On a test page with 1,600 conversions done at once, the work went from 363 ms to 184 ms (269 ms in v0.48.3). For the first screen of that page it went from 42 ms to 32 ms, against 20 ms in v0.48.3.
+- Pages with deeply nested content are scanned in about 60% of the time, because each element is checked once instead of once for everything inside it.
+
+### Saving training examples
+
+- Saving an example no longer rewrites all the others. With 12,000 examples stored, saving one more took over half a second and could freeze open pages for about a tenth of a second. It now takes a few milliseconds.
+- Examples you already have are moved to the new format the first time the add-on needs them. The original is only deleted once the copy has been checked, and an interrupted move starts over without losing or doubling anything.
+- If you go back to an older version, it will not see the examples that were moved. They are still stored, and show up again when you update.
+
+### Prices
+
+- Undoing a price whose dollars and cents are separate pieces now gives back its original formatting in every layout. Inside some nested layouts it came back as plain text.
+
+### For maintainers
+
+- `mg-training-store.js` is now the only code that reads the training examples as well as the only one that writes them. See "Gotchas" in `CLAUDE.md`.
+- New tests cover the move to the new format, interrupted at each step, the training-data section of the settings page, and the order of measuring and changing a page.
+
+**Full Changelog**: https://github.com/ja-ortiz-uniandes/metric-glance/compare/v0.49.0...v0.49.1
