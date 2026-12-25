@@ -41,6 +41,8 @@ extension/          The only thing packaged into the .xpi
                     picker, corrections, training-data logging
   background.js     Desktop right-click menu, keyboard command, onInstalled handler,
                     toolbar-button badge sync, per-site disable-list helpers
+  mg-training-store.js  Background: the only writer of mgTraining, one queue for
+                    every tab, the options page and the uploader
   mg-uploader.js    Background uploader: signs and POSTs training records to backend
   mg-privacy-watch.js  Background watcher: polls the published privacy policy and
                     notifies the user when its version marker changes
@@ -63,7 +65,7 @@ collect/            Backend. Never shipped in the add-on.
 test/               Playwright tests for converter.js. Never shipped in the add-on.
   helpers.js        Fixture loading, the window.browser stub, visible-text readers
   fixtures/         Minimal pages reproducing the markup that broke
-  specs/            detect, split-price, picker
+  specs/            one file per area; pipeline.spec.js covers the data path
 
 docs/               Live demo/test page published via GitHub Pages from /docs
 ```
@@ -74,7 +76,7 @@ docs/               Live demo/test page published via GitHub Pages from /docs
 
 ### How training data flows
 
-1. `converter.js` logs labeled examples to `browser.storage.local` under the key `mgTraining`, structured as `{ corrected: [], seen: [], auto: [] }`.
+1. `converter.js` logs labeled examples by sending them to `mg-training-store.js` (background), which keeps them in `browser.storage.local` under the key `mgTraining`, structured as `{ corrected: [], seen: [], auto: [] }`.
    - `corrected` tier: always logged. Every user action (convert-as, interpretation, price correction, not-a-conversion) is recorded here unconditionally.
    - `seen` tier: logged only when `settings.logSamples === true`. Records entries the user hovered but did not correct.
    - `auto` tier: logged only when `settings.logSamples === true`. A random sample (12%) of correct auto-detections, for dataset balance.
@@ -111,7 +113,7 @@ The marker and `CURRENT_PRIVACY_VERSION` must always be equal at release time. T
 
 - HMAC-SHA256 over `timestamp + "." + rawBody`, plus a +/- 5 min timestamp window
 - Strict server-side per-record validation
-- Per-install daily cap (2000 rows / 24h via D1 COUNT query)
+- Per-install daily cap (2000 rows / 24h via D1 COUNT query). A batch that does not fit in what is left is refused whole with a 429, never stored in part
 - UNIQUE `dedup_key` makes client retries idempotent
 - The secret ships in the extension and is extractable (acknowledged). Defense is layered validation and human review before any fine-tune.
 
@@ -123,7 +125,7 @@ The marker and `CURRENT_PRIVACY_VERSION` must always be equal at release time. T
 
 ### Client/server contract
 
-POST `{ install_id, records: [...] }` with headers `X-MG-Ts` (epoch seconds) and `X-MG-Sig` (HMAC-SHA256 hex). Success response: `{ ok: true, inserted, skipped }`. On `ok: true`, the uploader hard-deletes the sent records from local storage (race-safe set-difference re-read).
+POST `{ install_id, records: [...] }` with headers `X-MG-Ts` (epoch seconds) and `X-MG-Sig` (HMAC-SHA256 hex). Success response: `{ ok: true, inserted, skipped }`. On `ok: true`, the uploader hard-deletes the sent records from local storage (through the `mg-training-store.js` queue). On 413 it retries with half the batch.
 
 ---
 
@@ -183,9 +185,11 @@ settings against any page, and a test injects it into a fixture with
 layout that matters here (`elementFromPoint`, `getBoundingClientRect`), and
 neither engine can load an MV2 extension under Playwright anyway.
 
-**Covered:** detection, DOM rewriting, price rounding, Smart Picker.
+**Covered:** detection, DOM rewriting, price rounding, Smart Picker, undo, and
+(in Node, with fake storage and database) the training store, `mg-uploader.js`
+and the Worker.
 **Not covered, still manual in Firefox:** the manifest, `background.js`,
-`mg-uploader.js`, `mg-privacy-watch.js`, the options and welcome pages.
+`mg-privacy-watch.js`, the options and welcome pages.
 
 When fixing a detection or picker bug, add a fixture with the real markup that
 broke and check the test fails before the fix. See `test/README.md`.
@@ -298,7 +302,7 @@ When enough labeled data exists (hundreds to low thousands of corrected examples
 
 - **Inline scripts are blocked** by the extension CSP. All JS must be in external `.js` files referenced via `<script src="...">`. This is why `welcome.js` is a separate file.
 - **Non-persistent background page** (`"persistent": false`). The background page can be unloaded between events. Do not rely on in-memory state across alarm firings.
-- **`browser.storage.local` has no transactions**. The uploader uses a race-safe set-difference pattern: re-read fresh after server ack, remove only confirmed keys. Never write back a stale snapshot.
+- **`browser.storage.local` has no transactions**. Two contexts that read, change and write the same key overwrite each other. Never write `mgTraining` directly: go through `mg-training-store.js` (`update()` in the background, `mg-training-*` messages elsewhere). `mgRules` is written per host, on top of a fresh read.
 - **`window.close()` does not work** for tabs opened via `tabs.create`. Use `tabs.query({ active: true, currentWindow: true })` + `tabs.remove()` instead, or just show a "you can close this" message.
 - The `collect/` and `test/` directories each have their own `.gitignore` that re-includes `package.json` and `package-lock.json` (the root `.gitignore` would otherwise exclude them, since the extension itself has no build step).
 - LF->CRLF git warnings on Windows are harmless; do not add `.gitattributes` to suppress them without checking the team's preference first.

@@ -1,6 +1,7 @@
 # Tests
 
-Browser tests for `extension/converter.js`. Never packaged into the add-on:
+Browser tests for `extension/converter.js`, plus Node tests for the
+training-data path (`specs/pipeline.spec.js`). Never packaged into the add-on:
 `build-zip.ps1` and the release workflow only read `extension/`.
 
 ## Running them
@@ -40,14 +41,17 @@ buys us is real layout, which is the only way to test `elementFromPoint` and
 
 ## What is not covered
 
-`manifest.json`, `background.js`, `mg-uploader.js`, `mg-privacy-watch.js`, the
+`manifest.json`, `background.js`, `mg-privacy-watch.js`, the
 options and welcome pages, and anything about the packaged `.xpi`. Those still
 need a manual run: load `extension/manifest.json` via
 `about:debugging#/runtime/this-firefox` and use `docs/index.html`.
 
 ## Adding a case
 
-Put a minimal page in `fixtures/` with an `id` on each element you assert on,
+For one line of text, add a row to the list in `numbers.spec.js` or
+`price-boundaries.spec.js`; `loadMarkup()` builds the page.
+
+For anything bigger, put a minimal page in `fixtures/` with an `id` on each element you assert on,
 and a comment saying what the shape is and why it is hard. Prefer copying the
 real markup that broke (nesting, class names, inline styles) over a tidied
 version: the nesting is usually the bug.

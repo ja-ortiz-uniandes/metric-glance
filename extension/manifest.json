@@ -24,7 +24,7 @@
     "default_popup": "popup.html"
   },
   "background": {
-    "scripts": ["background.js", "mg-uploader.js", "mg-privacy-watch.js"],
+    "scripts": ["background.js", "mg-training-store.js", "mg-uploader.js", "mg-privacy-watch.js"],
     "persistent": false
   },
   "options_ui": {

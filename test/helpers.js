@@ -11,6 +11,7 @@ const { pathToFileURL } = require("url");
 
 const EXT_DIR = path.join(__dirname, "..", "extension");
 const CONVERTER = path.join(EXT_DIR, "converter.js");
+const STORE = path.join(EXT_DIR, "mg-training-store.js");
 const STYLES = path.join(EXT_DIR, "styles.css");
 const FIXTURES = path.join(__dirname, "fixtures");
 
@@ -54,7 +55,14 @@ async function installApiStub(page, overrides) {
         onChanged: { addListener() {} },
       },
       runtime: {
-        sendMessage(msg) { return Promise.resolve(answer(msg)); },
+        // Training-data messages go to mg-training-store.js when a test loads it
+        // (the `store` option), as they do to the background page.
+        sendMessage(msg) {
+          if (/^mg-training-/.test((msg && msg.type) || "") && window.mgTrainingStore) {
+            return new Promise((resolve) => { for (const fn of listeners) fn(msg, {}, resolve); });
+          }
+          return Promise.resolve(answer(msg));
+        },
         onMessage: { addListener(fn) { listeners.push(fn); } },
       },
     };
@@ -63,9 +71,20 @@ async function installApiStub(page, overrides) {
 
 // Load a fixture and run the content script over it.
 async function loadFixture(page, name, opts) {
-  const options = opts || {};
   await page.goto(fixtureUrl(name));
-  if (options.stub || options.settings) await installApiStub(page, options.settings);
+  return runContentScript(page, opts);
+}
+
+// The same for a snippet of body markup, for cases one line long.
+async function loadMarkup(page, body, opts) {
+  await page.setContent('<!DOCTYPE html><html lang="en"><body>' + body + "</body></html>");
+  return runContentScript(page, opts);
+}
+
+async function runContentScript(page, opts) {
+  const options = opts || {};
+  if (options.stub || options.settings || options.store) await installApiStub(page, options.settings);
+  if (options.store) await page.addScriptTag({ path: STORE });
   if (options.styles) await page.addStyleTag({ path: STYLES });
   await page.addScriptTag({ path: CONVERTER });
   return page;
@@ -104,6 +123,6 @@ async function visibleText(page, selector) {
 }
 
 module.exports = {
-  EXT_DIR, MARK, fixtureUrl, installApiStub, loadFixture, sendToContentScript,
+  EXT_DIR, MARK, fixtureUrl, installApiStub, loadFixture, loadMarkup, sendToContentScript,
   rawVisibleText, visibleText,
 };

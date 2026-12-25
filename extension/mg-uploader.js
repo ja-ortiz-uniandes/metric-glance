@@ -14,18 +14,10 @@
  *   opts in this script is completely inert and nothing leaves the device.
  *
  * Race safety (no transactions in browser.storage.local):
- *   - converter.js only ever APPENDS to mgTraining (inside its own serialized
- *     writeChain).
- *   - This uploader only ever REMOVES specific, already-confirmed records,
- *     identified by their stable key tuple. After {ok:true} it RE-READS
- *     mgTraining fresh and removes the uploaded keys as a set difference, never
- *     writing back a stale snapshot. Records the content script appended during
- *     the upload survive.
- *   - A content-script flush can still land between our read and our set();
- *     rather than relying on that window being "small enough", both sides
- *     bump a `rev` counter on every write and re-read to confirm their write
- *     stuck. On a mismatch (someone else committed in between) we retry
- *     against the fresher state instead of silently overwriting it.
+ *   Every change to mgTraining goes through the queue in mg-training-store.js,
+ *   which re-reads storage for each one. So after {ok:true} the uploaded
+ *   records are removed as a set difference from whatever is stored by then,
+ *   and records logged during the upload survive.
  *
  * Contract with worker.js:
  *   POST JSON { install_id, records: [...] }
@@ -168,65 +160,30 @@
   }
 
   // --- batch selection ----------------------------------------------------
-  // Take up to MAX_RECORDS oldest records, then trim by serialized body size so
-  // the payload stays under the worker limit. Returns { records, keys, body }.
-  function buildBatch(installId, all) {
+  // Take up to `limit` oldest records, then trim by serialized size so the
+  // payload stays under the worker limit. That limit is in bytes, and text in
+  // most scripts takes two to four bytes a character, so measure bytes.
+  // Returns { count, keys, body }.
+  function buildBatch(installId, all, limit) {
+    const enc = new TextEncoder();
     const ordered = all.slice().sort((a, b) => (a.ts || 0) - (b.ts || 0));
-    let pick = ordered.slice(0, MAX_RECORDS);
-
-    let wire, body;
+    let pick = ordered.slice(0, limit);
+    let body = "";
     while (pick.length) {
-      wire = pick.map(toWire);
-      body = JSON.stringify({ install_id: installId, records: wire });
-      if (body.length <= MAX_BODY_BYTES) break;
-      // Drop the largest tail until it fits (or down to a single record).
-      pick = pick.slice(0, Math.max(1, Math.floor(pick.length * 0.8)));
-      if (pick.length === 1) {
-        body = JSON.stringify({ install_id: installId, records: pick.map(toWire) });
-        break;
-      }
+      body = JSON.stringify({ install_id: installId, records: pick.map(toWire) });
+      if (pick.length === 1 || enc.encode(body).length <= MAX_BODY_BYTES) break;
+      pick = pick.slice(0, Math.max(1, Math.floor(pick.length * 0.8))); // drop the newest
     }
     if (!pick.length) return null;
-    const keys = new Set(pick.map(recKey));
-    return { keys, body };
+    return { count: pick.length, keys: new Set(pick.map(recKey)), body };
   }
 
-  // Remove confirmed keys from a FRESH read of mgTraining (set difference), so
-  // anything appended during the upload is preserved. converter.js's flushLog
-  // can append to this same key from a content-script context at any time, so
-  // a plain read-then-write here could still silently clobber a concurrent
-  // append if it lands between our read and our write. `rev` (bumped on every
-  // write by both sides) lets us detect that after the fact: if the value we
-  // just wrote isn't what comes back, someone else committed in between, and
-  // we retry against their fresher state instead of leaving that write lost.
-  async function deleteConfirmed(keys) {
-    const { mgTraining } = await getLocal({ mgTraining: {} });
-    if (Array.isArray(mgTraining)) {
-      // Legacy flat array: rebuild filtered, keep flat. One-time migration
-      // path (converter.js upgrades it to the tiered format on its own next
-      // write), not worth the CAS machinery below.
-      const next = mgTraining.filter((r) => !keys.has(recKey(r)));
-      await setLocal({ mgTraining: next });
-      return;
-    }
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const { mgTraining: fresh } = attempt === 0
-        ? { mgTraining }
-        : await getLocal({ mgTraining: {} });
-      let store = fresh;
-      if (!store || typeof store !== "object") store = {};
-      const rev = store.rev || 0;
-      const prune = (arr) => (arr || []).filter((r) => !keys.has(recKey(r)));
-      const next = {
-        corrected: prune(store.corrected),
-        seen: prune(store.seen),
-        auto: prune(store.auto),
-        rev: rev + 1,
-      };
-      await setLocal({ mgTraining: next });
-      const check = await getLocal({ mgTraining: {} });
-      if (check.mgTraining && check.mgTraining.rev === next.rev) return;
-    }
+  // Remove confirmed records from the store as it is now.
+  function deleteConfirmed(keys) {
+    return self.mgTrainingStore.update((store) => {
+      for (const t of ["corrected", "seen", "auto"]) store[t] = store[t].filter((r) => !keys.has(recKey(r)));
+      return store;
+    });
   }
 
   // --- one upload cycle ---------------------------------------------------
@@ -244,25 +201,27 @@
       const all = flatten(mgTraining);
       if (!all.length) return;
 
-      const batch = buildBatch(installId, all);
-      if (!batch) return;
+      let batch, resp;
+      for (let limit = MAX_RECORDS; ; limit = Math.floor(batch.count / 2)) {
+        batch = limit >= 1 ? buildBatch(installId, all, limit) : null;
+        if (!batch) return;
 
-      const ts = Math.floor(Date.now() / 1000);
-      const sig = await hmacHex(CLIENT_SECRET, ts + "." + batch.body);
-
-      let resp;
-      try {
-        resp = await fetch(ENDPOINT, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-MG-Ts": String(ts),
-            "X-MG-Sig": sig,
-          },
-          body: batch.body,
-        });
-      } catch (e) {
-        return; // network error: keep records, try next cycle
+        const ts = Math.floor(Date.now() / 1000);
+        const sig = await hmacHex(CLIENT_SECRET, ts + "." + batch.body);
+        try {
+          resp = await fetch(ENDPOINT, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-MG-Ts": String(ts),
+              "X-MG-Sig": sig,
+            },
+            body: batch.body,
+          });
+        } catch (e) {
+          return; // network error: keep records, try next cycle
+        }
+        if (resp.status !== 413) break; // too large: try again with half
       }
 
       if (resp.status === 429) return; // rate limited: back off, keep records

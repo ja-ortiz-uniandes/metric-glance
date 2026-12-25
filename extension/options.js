@@ -694,7 +694,7 @@
   });
 
   $clear.addEventListener("click", () => {
-    api.storage.local.set({ mgTraining: { corrected: [], seen: [], auto: [] } }).then(renderCounts);
+    api.runtime.sendMessage({ type: "mg-training-clear" }).then(renderCounts, renderCounts);
   });
 
   renderCounts();

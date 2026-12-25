@@ -9,7 +9,9 @@
  *   2. Validates every record server-side against a strict shape and value
  *      rules. This is the real defence against junk/poisoning: an attacker now
  *      has to send well-formed, plausible records, not garbage.
- *   3. Throttles per install_id per 24h.
+ *   3. Throttles per install_id per 24h. A batch that does not fit in what is
+ *      left of the day is refused whole: the client deletes everything it sent
+ *      when it gets ok:true, so storing only part of a batch would lose the rest.
  *   4. Inserts into D1 with a UNIQUE dedup_key (INSERT OR IGNORE), so client
  *      retries never duplicate rows.
  *
@@ -182,8 +184,7 @@ export default {
     } catch {
       return json({ ok: false, error: "db" }, 500);
     }
-    if (used >= DAILY_CAP) return json({ ok: false, error: "rate_limited", inserted: 0 }, 429);
-    const room = DAILY_CAP - used;
+    if (used + records.length > DAILY_CAP) return json({ ok: false, error: "rate_limited", inserted: 0 }, 429);
 
     // --- validate, build statements ---
     const insert = env.DB.prepare(
@@ -197,7 +198,6 @@ export default {
     const stmts = [];
     let skipped = 0;
     for (const raw of records) {
-      if (stmts.length >= room) break;
       const v = validateRecord(raw);
       if (!v) { skipped++; continue; }
       const dedup = await sha256Hex(

@@ -96,7 +96,8 @@
   let rules = { hosts: {} };
 
   function norm(s) {
-    return String(s).trim().toLowerCase().replace(/\s+/g, " ");
+    // The two characters are runText()'s markers, which are not on the page.
+    return String(s).replace(/[\u2063\u2064]/g, "").trim().toLowerCase().replace(/\s+/g, " ");
   }
 
   // ---------------------------------------------------------------
@@ -126,8 +127,25 @@
     if (b) { b.block = b.block || []; b.forceUnit = b.forceUnit || []; b.forcePrice = b.forcePrice || []; }
     return b || EMPTY_BUCKET;
   }
+  // Write back this site's bucket only, on top of a fresh read. Writing the
+  // whole in-memory `rules` would undo corrections other tabs made on other
+  // sites whenever this page's copy is out of date (a page restored from the
+  // back/forward cache, for one). The bucket is captured now, so a storage
+  // event that replaces `rules` before the write runs cannot lose it.
+  let rulesDirty = null;
+  let rulesChain = Promise.resolve();
   function persistRules() {
-    if (storage) storage.set({ mgRules: rules });
+    if (!storage) return;
+    rulesDirty = JSON.stringify((rules.hosts || {})[HOST] || null);
+    rulesChain = rulesChain.then(async () => {
+      if (rulesDirty === null) return; // an earlier write already covered this
+      const mine = JSON.parse(rulesDirty);
+      rulesDirty = null;
+      const res = await storage.get({ mgRules: DEFAULT_RULES });
+      const hosts = { ...((res.mgRules && res.mgRules.hosts) || {}) };
+      if (mine) hosts[HOST] = mine; else delete hosts[HOST];
+      await storage.set({ mgRules: { hosts } });
+    }).catch(() => {});
   }
 
   // ---------------------------------------------------------------
@@ -135,9 +153,9 @@
   //
   // Every manual change (convert-as, round-as-price, interpretation switch,
   // mark-incorrect) pushes an inverse onto a per-page stack. Ctrl/Cmd+Z runs
-  // the most recent inverse: it puts the DOM back the way it was and rolls the
-  // persisted correction rules back to their prior snapshot, so the change does
-  // not silently re-apply. The stack lives only for this page load; on reload,
+  // the most recent inverse: it puts the DOM back the way it was and reverses
+  // the correction rules that change added or replaced, so the change does not
+  // silently re-apply. Rules made since then, here or on other sites, stay. The stack lives only for this page load; on reload,
   // remaining conversions re-apply from the stored rules as usual. The keydown
   // handler ignores Ctrl/Cmd+Z while a text field is focused, so typing undo in
   // an input, textarea, or contenteditable still does the normal thing.
@@ -162,27 +180,57 @@
   // immediately re-converted.
   let suppressScanUntil = 0;
 
+  const RULE_KINDS = ["block", "forceUnit", "forcePrice"];
   function snapshotRules() {
-    try { return JSON.stringify(rules); } catch (e) { return null; }
+    try { return JSON.stringify((rules.hosts || {})[HOST] || {}); } catch (e) { return null; }
+  }
+  // What a change did to this site's rules, as {kind: {added, removed}} plus
+  // the site's rounding step when that moved. Comparing before and after keeps
+  // undo to the one change, instead of putting a whole old snapshot back.
+  function rulesDelta(beforeSnap) {
+    let before;
+    try { before = JSON.parse(beforeSnap); } catch (e) { return null; }
+    if (!before) return null;
+    const after = (rules.hosts || {})[HOST] || {};
+    const delta = { kinds: {}, step: null };
+    for (const k of RULE_KINDS) {
+      const a = (before[k] || []).map((r) => JSON.stringify(r));
+      const b = (after[k] || []).map((r) => JSON.stringify(r));
+      delta.kinds[k] = {
+        added: b.filter((r) => !a.includes(r)),
+        removed: a.filter((r) => !b.includes(r)),
+      };
+    }
+    const from = before.priceStep || null, to = after.priceStep || null;
+    if (from !== to) delta.step = { from, to };
+    return delta;
   }
   // trainRange is [from, to]: the exclusive-lower/inclusive-upper window of
   // training-record uids this change produced, so undo can retract them (a
   // conversion the user immediately took back must not be logged as a correct
   // example, positive or negative).
   function pushUndo(label, domUndo, rulesBefore, trainRange) {
-    undoStack.push({ label, domUndo, rulesBefore, trainRange });
+    undoStack.push({ label, domUndo, delta: rulesDelta(rulesBefore), trainRange });
     if (undoStack.length > UNDO_MAX) undoStack.shift();
   }
-  function restoreRules(snap) {
-    if (snap == null) return;
-    try { rules = JSON.parse(snap); persistRules(); } catch (e) { /* keep current rules */ }
+  function revertRules(delta) {
+    if (!delta) return;
+    const b = bucket(true);
+    for (const k of RULE_KINDS) {
+      const d = delta.kinds[k];
+      b[k] = b[k].filter((r) => !d.added.includes(JSON.stringify(r)));
+      for (const r of d.removed) if (!b[k].some((x) => JSON.stringify(x) === r)) b[k].push(JSON.parse(r));
+    }
+    if (delta.step && (b.priceStep || null) === delta.step.to) b.priceStep = delta.step.from;
+    if (!RULE_KINDS.some((k) => b[k].length) && !b.priceStep && !b.currency) delete rules.hosts[HOST];
+    persistRules();
   }
   function performUndo() {
     const e = undoStack.pop();
     if (!e) return false;
     suppressScanUntil = Date.now() + 600;
     try { if (typeof e.domUndo === "function") e.domUndo(); } catch (err) { /* node detached */ }
-    restoreRules(e.rulesBefore);
+    revertRules(e.delta);
     if (e.trainRange) removeTrainingByRange(e.trainRange[0], e.trainRange[1]);
     hidePanel();
     flashUndo(e.label);
@@ -340,62 +388,31 @@
   // sentence window, and the span's character offsets within that window
   // (so it can be turned into BIO tags). "not_a_conversion" examples are the
   // negative labels; "interpretation:<id>" records which reading was correct.
-  // Buffer records in memory and flush them in a single batched, serialized
-  // write. Logging many at once (e.g. sampled detections across a page) would
-  // otherwise race: each async get/set would clobber the others.
+  // Buffer records in memory and hand them to the background store in batches.
+  // Only mg-training-store.js writes mgTraining: this script runs in every tab
+  // at once, and separate read-then-write cycles would overwrite each other.
   let pendingLog = [];
   let flushTimer = null;
-  let writeChain = Promise.resolve();
   const FLUSH_DELAY = 400;
-  // Monotonic id stamped on every logged record (local only, never uploaded:
-  // toWire() in mg-uploader.js whitelists fields, so _uid is dropped on the
-  // wire). Undo uses it to find and delete the records a change produced.
+  const FLUSH_RETRIES = 3;
+  // Local handle stamped on every logged record: a random id for this page load
+  // plus a counter. Neither is uploaded (toWire() in mg-uploader.js whitelists
+  // fields). Undo uses the pair to delete exactly the records a change
+  // produced; the counter alone restarts at every page load, so it would also
+  // match older records from other pages.
   let trainUid = 0;
+  const TRAIN_PAGE = Array.from(crypto.getRandomValues(new Uint8Array(12)),
+    (b) => b.toString(16).padStart(2, "0")).join("");
+  const retracted = []; // [lo, hi] uid ranges taken back on this page
 
   const CTX_BEFORE = 400;   // context kept before the span
   const CTX_AFTER = 200;    // context kept after (before is ~2x after)
-  const TRAIN_CAPS = { corrected: 6000, seen: 4000, auto: 2000 };
 
-  function capArr(a, n) { if (a.length > n) a.splice(0, a.length - n); return a; }
-  function migrateTraining(store) {
-    if (Array.isArray(store)) { // old flat-array format -> route by label into tiers
-      const out = { corrected: [], seen: [], auto: [] };
-      for (const r of store) {
-        const l = (r && r.label) || "";
-        const t = l.indexOf("auto:") === 0 ? "auto" : (l.indexOf("seen:") === 0 ? "seen" : "corrected");
-        out[t].push(r);
-      }
-      return out;
-    }
-    if (!store || typeof store !== "object") store = {};
-    store.corrected = store.corrected || [];
-    store.seen = store.seen || [];
-    store.auto = store.auto || [];
-    return store;
-  }
-
-  // Optimistic-concurrency write: mg-uploader.js (a separate background
-  // context) also reads-modifies-writes this same key when deleting uploaded
-  // records, so a plain get-then-set here could silently clobber a deletion
-  // (or vice versa) if the two land back to back. `rev` is bumped on every
-  // write and re-checked immediately after; a mismatch means someone else
-  // committed in between, so we retry against the now-current state instead
-  // of overwriting it. `mutate` returns the next store, or a falsy value to
-  // abort without writing.
-  async function writeTrainingCAS(mutate) {
-    for (let attempt = 0; attempt < 5; attempt++) {
-      let res;
-      try { res = await storage.get({ mgTraining: {} }); } catch (e) { return; }
-      const store = migrateTraining(res.mgTraining);
-      const rev = store.rev || 0;
-      const next = mutate(store);
-      if (!next) return;
-      next.rev = rev + 1;
-      try { await storage.set({ mgTraining: next }); } catch (e) { return; }
-      let check;
-      try { check = await storage.get({ mgTraining: {} }); } catch (e) { return; }
-      if (check.mgTraining && check.mgTraining.rev === next.rev) return;
-    }
+  // Resolves true once the background store confirms the change.
+  function sendToStore(msg) {
+    try {
+      return Promise.resolve(api.runtime.sendMessage(msg)).then((r) => !!(r && r.ok), () => false);
+    } catch (e) { return Promise.resolve(false); }
   }
 
   function flushLog() {
@@ -403,36 +420,31 @@
     if (!storage || !pendingLog.length) return;
     const batch = pendingLog;
     pendingLog = [];
-    writeChain = writeChain
-      .then(() => writeTrainingCAS((store) => {
-        for (const r of batch) (store[r.tier] || store.corrected).push(r);
-        capArr(store.corrected, TRAIN_CAPS.corrected);
-        capArr(store.seen, TRAIN_CAPS.seen);
-        capArr(store.auto, TRAIN_CAPS.auto);
-        return store;
-      }))
-      .catch(() => {});
+    sendToStore({ type: "mg-training-append", records: batch }).then((ok) => {
+      if (ok) return;
+      // Not confirmed: keep the records and try again, minus anything undone in
+      // the meantime. The store ignores repeats, so a lost reply is harmless.
+      const again = batch.filter((r) => {
+        const tries = (flushTries.get(r) || 0) + 1;
+        flushTries.set(r, tries);
+        return tries < FLUSH_RETRIES && !retracted.some(([lo, hi]) => r._uid > lo && r._uid <= hi);
+      });
+      if (!again.length) return;
+      pendingLog = again.concat(pendingLog);
+      if (!flushTimer) flushTimer = setTimeout(flushLog, FLUSH_DELAY * 5);
+    });
   }
+  const flushTries = new WeakMap();
 
-  // Retract the training records produced by an undone change: uids in
-  // (lo, hi]. Drops them from the not-yet-flushed buffer, and appends a delete
-  // to the same serialized write chain flushLog uses, so it runs after any
-  // pending flush and catches records that were already written to storage.
+  // Retract the training records produced by an undone change: this page's uids
+  // in (lo, hi]. Drops them from the not-yet-flushed buffer and tells the store
+  // to delete any it already has (messages arrive in order, so an append sent
+  // just before this one has been applied by then).
   function removeTrainingByRange(lo, hi) {
     if (!(hi > lo)) return;
-    const inRange = (r) => r && r._uid > lo && r._uid <= hi;
-    pendingLog = pendingLog.filter((r) => !inRange(r));
-    if (!storage) return;
-    writeChain = writeChain
-      .then(() => writeTrainingCAS((store) => {
-        let changed = false;
-        for (const tier of ["corrected", "seen", "auto"]) {
-          const kept = store[tier].filter((r) => !inRange(r));
-          if (kept.length !== store[tier].length) { store[tier] = kept; changed = true; }
-        }
-        return changed ? store : null;
-      }))
-      .catch(() => {});
+    retracted.push([lo, hi]);
+    pendingLog = pendingLog.filter((r) => !(r._uid > lo && r._uid <= hi));
+    if (storage) sendToStore({ type: "mg-training-retract", page: TRAIN_PAGE, lo, hi });
   }
 
   // Nearest containing tag + nearest preceding heading: strong "what kind of
@@ -468,9 +480,10 @@
     return full.slice(start, end).replace(/\s+/g, " ").trim().slice(0, 300);
   }
   function splitNumUnit(text) {
-    const m = /(-?[\d.,]+)\s*(.*)$/.exec((text || "").trim());
-    if (!m) return { num: null, unit: (text || "").trim() };
-    return { num: parseFloat(m[1].replace(/,/g, "")), unit: m[2].trim() };
+    const t = (text || "").trim();
+    const q = firstQuantity(t);
+    if (!q) return { num: null, unit: t };
+    return { num: q.value, unit: t.slice(q.end).trim() };
   }
   function pageUnitIds() {
     const seen = {}, out = [];
@@ -502,7 +515,8 @@
     const nu = splitNumUnit(span);
     const dom = domSignals(opts.node);
     pendingLog.push({
-      _uid: ++trainUid,                       // local handle for undo; stripped by toWire()
+      _page: TRAIN_PAGE,                      // local handle for undo; stripped by toWire()
+      _uid: ++trainUid,
       label,
       tier,                                   // corrected | seen | auto (value)
       span,
@@ -623,28 +637,120 @@
     ] },
   ];
 
-  const NUM = "(-?\\d{1,3}(?:,\\d{3})+|-?\\d+)(?:\\.(\\d+))?(?:\\s+(\\d+)\\s*/\\s*(\\d+))?";
+  // Every number the engine reads goes through QTY and parseQuantity, so a
+  // fraction or a leading decimal point means the same thing in detection, in
+  // manual conversion and in the panel. Longest forms first:
+  //   1 1/2, 1-1/2, 1 and 1/2, 1\u00BD   whole number plus fraction
+  //   3/4, \u00BE                       fraction alone
+  //   1,234.5                       plain number
+  //   .5                            leading decimal point
+  const VULGAR = {
+    "\u00BC": 1 / 4, "\u00BD": 1 / 2, "\u00BE": 3 / 4, "\u2150": 1 / 7, "\u2151": 1 / 9,
+    "\u2152": 1 / 10, "\u2153": 1 / 3, "\u2154": 2 / 3, "\u2155": 1 / 5, "\u2156": 2 / 5,
+    "\u2157": 3 / 5, "\u2158": 4 / 5, "\u2159": 1 / 6, "\u215A": 5 / 6, "\u215B": 1 / 8,
+    "\u215C": 3 / 8, "\u215D": 5 / 8, "\u215E": 7 / 8,
+  };
+  const VULGAR_CLASS = "[" + Object.keys(VULGAR).join("") + "]";
+  const NUMERIC_RE = new RegExp("\\d|" + VULGAR_CLASS); // is there a number here at all
+  const INT_SRC = "(?:\\d{1,3}(?:,\\d{3})+|\\d+)";
+  const FRAC_SRC = "\\d+\\s*[/\u2044]\\s*\\d+";
+  const QTY = "(?:" +
+    INT_SRC + "(?:\\s+(?:and\\s+)?|\\s*-\\s*)" + FRAC_SRC + "(?![\\d/\u2044])" +
+    "|" + INT_SRC + "[\\s-]?" + VULGAR_CLASS +
+    "|" + FRAC_SRC + "(?![\\d/\u2044])" +
+    "|" + VULGAR_CLASS +
+    "|" + INT_SRC + "(?:\\.\\d+)?" +
+    "|\\.\\d+)";
+  // A typographic minus (U+2212) or an en dash is how many pages write a
+  // negative temperature.
+  const SIGN = "[-\u2212\u2013]";
+  // GLUE marks a place where digits from two different elements touch with
+  // nothing between them on screen; see runText(). A number next to one is
+  // unreadable, so it never starts there.
+  const GLUE = "\u2063";
+  const CENTS = "\u2064"; // the same, where the second part is a price's cents
+  const QTY_START = "(?<![\\w" + GLUE + CENTS + "])";
+
+  // Denominators people write measurements in. Anything else with a slash
+  // ("24/7", a date) is not a fraction.
+  const FRAC_DENS = new Set([2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 20, 32, 64, 100]);
+  // The value of a string matched by QTY (with an optional sign), or NaN.
+  function parseQuantity(src) {
+    let t = String(src).trim();
+    let sign = 1;
+    if (/^[-\u2212\u2013]/.test(t)) { sign = -1; t = t.slice(1).trim(); }
+    let v = 0;
+    const last = t.slice(-1);
+    const fm = /(\d+)\s*[/\u2044]\s*(\d+)$/.exec(t);
+    if (VULGAR[last] !== undefined) {
+      v = VULGAR[last];
+      t = t.slice(0, -1);
+    } else if (fm) {
+      const n = Number(fm[1]), d = Number(fm[2]);
+      if (!FRAC_DENS.has(d) || n >= d || n === 0) return NaN;
+      v = n / d;
+      t = t.slice(0, fm.index);
+    }
+    t = t.replace(/(?:\s*-|\s+and)?\s*$/, "").replace(/,/g, "");
+    if (t) {
+      const whole = Number(t);
+      if (!isFinite(whole)) return NaN;
+      v += whole;
+    }
+    return sign * v;
+  }
+  // Whether a number may start at `start`. Rejects the tail of something longer
+  // that did not parse as a whole ("24/7 lb" is not "7 lb", "1.2.3 in" is not
+  // "3 in"), but keeps the amount after a price's slash ("$5/10 lb").
+  function startOk(text, start) {
+    const before = text.slice(Math.max(0, start - 24), start);
+    if (/(?:^|[^.])\.$/.test(before)) return false;
+    if (text[start] === "." && /\.$/.test(before)) return false; // the last dot of "...5 miles"
+    if (/[/\u2044]\s*$/.test(before)) {
+      const m = /(?:([$\u20AC\u00A3\u00A5])\s?)?([\d.,]+)\s*[/\u2044]\s*$/.exec(before);
+      if (m && !m[1]) return false;
+    }
+    return true;
+  }
+  const afterCurrency = (text, start) => /[$\u20AC\u00A3\u00A5]\s?$/.test(text.slice(Math.max(0, start - 2), start));
+  const QTY_FIND = new RegExp(QTY_START + SIGN + "?" + QTY, "g");
+  // The first readable number in a piece of text the user picked:
+  // {value, start, end}, or null.
+  function firstQuantity(text) {
+    const t = String(text || "");
+    QTY_FIND.lastIndex = 0;
+    let m;
+    while ((m = QTY_FIND.exec(t)) !== null) {
+      const value = parseQuantity(m[0]);
+      if (isFinite(value) && startOk(t, m.index)) return { value, start: m.index, end: m.index + m[0].length };
+      QTY_FIND.lastIndex = m.index + 1;
+    }
+    return null;
+  }
   const UNIT_ALT = UNITS.map((u) => u.pattern).join("|");
   // Retail dimension notation puts an axis letter straight after the unit mark
   // ("36\"W x 18\"H", "36\"L x 18\"W x 4\"D"), which a plain word boundary
   // rejects. The letter is only looked at, never consumed, so it stays on the
   // page and the result reads "91.4 cm W x 45.7 cm H".
   const AXIS_TAIL = "(?:(?![\\w°])|(?=[WHDL](?![A-Za-z0-9])))";
-  const UNIT_RE = new RegExp("(?<![\\w])" + NUM + "\\s*(" + UNIT_ALT + ")" + AXIS_TAIL, "gi");
+  const UNIT_RE = new RegExp(QTY_START + "(" + SIGN + "?" + QTY + ")\\s*(" + UNIT_ALT + ")" + AXIS_TAIL, "gi");
+  // "5-10 miles", "5 to 10 miles", "between 5 and 10 miles", "20-30\u00B0F": two
+  // numbers sharing the unit after the second one.
+  const RANGE_RE = new RegExp(
+    QTY_START + "(" + SIGN + "?" + QTY + ")(\\s*\u00B0)?(\\s*[-\u2010-\u2015\u2212]\\s*|\\s+(?:to|through|or|and)\\s+)(" +
+    SIGN + "?" + QTY + ")\\s*(" + UNIT_ALT + ")" + AXIS_TAIL, "gi"
+  );
   const UNIT_RES = UNITS.map((u) => ({ unit: u, re: new RegExp("^(?:" + u.pattern + ")$", "i") }));
 
   // Dimension lists sharing one trailing unit. With ×/x separators we allow
   // bare in/ft/yd (the × strongly signals dimensions); with "by" we require
   // full unit words, since "5 by 3 in the box" is ordinary English.
   const DIM_UNIT_ALT = "in|inch|inches|in\\.|″|ft|feet|foot|ft\\.|′|yd|yds?|yards?|yd\\.";
-  const DIM_NUM = "\\d{1,3}(?:,\\d{3})+|\\d+";
   const DIM_RE_X = new RegExp(
-    "(?<![\\w])(" + DIM_NUM + "(?:\\.\\d+)?)((?:\\s*[x×]\\s*(?:" + DIM_NUM + ")(?:\\.\\d+)?){1,})\\s*(" + DIM_UNIT_ALT + ")(?![\\w°])",
-    "gi"
+    QTY_START + "(" + QTY + "(?:\\s*[x×]\\s*" + QTY + ")+)\\s*(" + DIM_UNIT_ALT + ")(?![\\w°])", "gi"
   );
   const DIM_RE_BY = new RegExp(
-    "(?<![\\w])(" + DIM_NUM + "(?:\\.\\d+)?)((?:\\s*by\\s*(?:" + DIM_NUM + ")(?:\\.\\d+)?){1,})\\s*(" + UNIT_ALT + ")(?![\\w°])",
-    "gi"
+    QTY_START + "(" + QTY + "(?:\\s*by\\s*" + QTY + ")+)\\s*(" + UNIT_ALT + ")(?![\\w°])", "gi"
   );
   const DIM_UNITS = [
     { re: /^(?:in|inch|inches|in\.|[″"])$/i, name: "inches" },
@@ -660,7 +766,7 @@
   // Compound feet+inches written as 5'10" or 5′10″ (or mixed). Matched as a
   // single span so it wins over the partial 10" match from UNIT_RE.
   const HEIGHT_RE = new RegExp(
-    "(\\d+(?:\\.\\d+)?)\\s*[′']\\s*(\\d+(?:\\.\\d+)?)\\s*[″\"](?![\\w°])",
+    QTY_START + "(\\d+(?:\\.\\d+)?)\\s*[′']\\s*-?\\s*(" + QTY + ")\\s*[″\"](?![\\w°])",
     "gi"
   );
 
@@ -1033,6 +1139,15 @@
   const CATBASE = {}; // default (canonical) base symbol + dim per category
   for (const cat in CAT_UNIT_OPTIONS) CATBASE[cat] = { sym: CAT_UNIT_OPTIONS[cat][0].sym, dim: CAT_UNIT_OPTIONS[cat][0].dim };
   const SPECIAL = {}; // (no fixed non-prefix measurements remain)
+  // Everyday units that are not prefix + base. The hectare fills the gap between
+  // m\u00B2 and km\u00B2 (a factor of a million) and is offered whenever km\u00B2 is.
+  const EXTRA_SCALES = { Area: [["ha", 1e4, 3]] };
+  // The same size under the name people use: nobody reads weights in megagrams.
+  const SYM_ALIAS = { Mg: "t" };
+  // The global tiers cover every measurement, but distances and areas are not
+  // written in megametres or square megametres. A per-measurement override in
+  // Preferences can still ask for them.
+  const MAX_SHARED_EXP = { Length: 3, Area: 3 };
   const DEFAULT_EXPS = [-3, -2, 0, 3, 6, 9]; // milli, centi, base, kilo, mega, giga
   // Max relative rounding error fmtScale tolerates before preferring a finer
   // unit. At low decimalPlaces a coarse unit can be wildly off (0.6858 m shown
@@ -1047,6 +1162,11 @@
   }
   // Resolve a unit symbol to {cat, factor} (base units per 1 unit), or null.
   function symInfo(sym) {
+    for (const cat in EXTRA_SCALES) {
+      const u = EXTRA_SCALES[cat].find((x) => x[0] === sym);
+      if (u) return { cat, factor: u[1] };
+    }
+    for (const long in SYM_ALIAS) if (SYM_ALIAS[long] === sym) sym = long;
     for (const cat in SPECIAL) {
       const u = SPECIAL[cat].find((x) => x[0] === sym);
       if (u) return { cat, factor: u[1] };
@@ -1065,12 +1185,20 @@
   function symFactor(sym) { const i = symInfo(sym); return i ? i.factor : null; }
   function scalesFromExps(cat, exps) {
     const baseSym = (settings.catBase && settings.catBase[cat]) || CATBASE[cat].sym;
-    return exps.map((e) => {
+    const out = exps.map((e) => {
       const psym = (PREFIXES.find((p) => p[0] === e) || [0, ""])[1];
       const sym = psym + baseSym;
       const f = symFactor(sym);
-      return f != null ? [sym, f] : null;
+      return f != null ? [SYM_ALIAS[sym] || sym, f] : null;
     }).filter(Boolean);
+    for (const [sym, f, withExp] of EXTRA_SCALES[cat] || []) if (exps.includes(withExp)) out.push([sym, f]);
+    return out;
+  }
+  // The shared tiers as they apply to one category (see MAX_SHARED_EXP).
+  function sharedExps(cat, exps) {
+    const max = MAX_SHARED_EXP[cat];
+    const kept = max === undefined ? exps : exps.filter((e) => e <= max);
+    return kept.length ? kept : exps;
   }
   function scalesFromSyms(cat, syms) {
     return syms.map((s) => { const f = symFactor(s); return f != null ? [s, f] : null; }).filter(Boolean);
@@ -1083,7 +1211,7 @@
     }
     const per = settings.displayTiersByCat && settings.displayTiersByCat[cat];
     const exps = (per && per.length) ? per
-      : ((settings.displayTiers && settings.displayTiers.length) ? settings.displayTiers : DEFAULT_EXPS);
+      : sharedExps(cat, (settings.displayTiers && settings.displayTiers.length) ? settings.displayTiers : DEFAULT_EXPS);
     return scalesFromExps(cat, exps);
   }
   // The shipped default ladder for a category. Used as a fallback in fmtScale
@@ -1091,7 +1219,7 @@
   // leading zero (e.g. cm disabled, so 27 in would otherwise read "0.69 m").
   function defaultExps(cat) {
     const per = DEFAULT_SETTINGS.displayTiersByCat && DEFAULT_SETTINGS.displayTiersByCat[cat];
-    return (per && per.length) ? per : DEFAULT_SETTINGS.displayTiers;
+    return (per && per.length) ? per : sharedExps(cat, DEFAULT_SETTINGS.displayTiers);
   }
   function enabledHoverScales(cat) {
     if (SPECIAL[cat]) {
@@ -1100,7 +1228,7 @@
       return [];
     }
     const per = settings.hoverTiersByCat && settings.hoverTiersByCat[cat];
-    const exps = (per && per.length) ? per : settings.hoverTiers;
+    const exps = (per && per.length) ? per : sharedExps(cat, settings.hoverTiers || []);
     if (exps && exps.length) return scalesFromExps(cat, exps);
     return [];
   }
@@ -1191,7 +1319,10 @@
       // those so a faithful finer unit (140 cm) is preferred.
       const ab = Math.abs(base);
       const lossy = ab > 0 && Math.abs(rounded * f - ab) / ab > LOSS_TOL ? 1 : 0;
-      const score = [intDigits > maxOOM ? 1 : 0, lossy, leadingZero, intDigits, ds.length, -f];
+      // A long number is a nuisance; a wrong one is an error. So being faithful
+      // comes first, then not starting with "0.", and only then the digit cap
+      // (35 acres is "14 ha", never "0.1 km\u00B2").
+      const score = [lossy, leadingZero, intDigits > maxOOM ? 1 : 0, intDigits, ds.length, -f];
       if (betterScore(score, fbScore)) { fbScore = score; fbSym = sym; fbV = v; }
       if (rounded === 0) return;
       if (betterScore(score, bestScore)) { bestScore = score; bestSym = sym; bestV = v; }
@@ -1201,7 +1332,7 @@
     // (or nothing rounded above zero), the configured tiers lack a fine enough
     // unit. Rather than show e.g. "0.69 m" (or "1 m") for 27 in, reach into the
     // category's shipped default ladder for a finer, faithful unit (here cm).
-    if ((!bestSym || bestScore[1] === 1 || bestScore[2] === 1) && !SPECIAL[cat]) {
+    if ((!bestSym || bestScore[0] === 1 || bestScore[1] === 1) && !SPECIAL[cat]) {
       for (const [sym, f] of scalesFromExps(cat, defaultExps(cat))) consider(sym, f);
     }
     const sym = bestSym || fbSym || units[units.length - 1][0];
@@ -1212,7 +1343,7 @@
 
   function round(v, d) {
     const f = Math.pow(10, d);
-    return (Math.round(v * f) / f).toLocaleString("en-US");
+    return (Math.round(v * f) / f + 0).toLocaleString("en-US"); // + 0 turns -0 into 0
   }
   function smartRound(v) {
     const a = Math.abs(v);
@@ -1230,14 +1361,6 @@
   function formatEnergy(j) { return fmtScale("Energy", j); }
   function formatPressure(kpa) { return fmtScale("Pressure", kpa * 1000); }
   function formatPower(w) { return fmtScale("Power", w); }
-
-  function parseValue(intPart, decPart, fracNum, fracDen) {
-    let v = parseFloat(intPart.replace(/,/g, ""));
-    const sign = v < 0 ? -1 : 1;
-    if (decPart) v += sign * parseFloat("0." + decPart.replace(/\s/g, ""));
-    if (fracNum && fracDen && parseFloat(fracDen) !== 0) v += sign * (parseFloat(fracNum) / parseFloat(fracDen));
-    return v;
-  }
 
   // ---------------------------------------------------------------
   // Price engine
@@ -1298,6 +1421,11 @@
 
   // The money regex. Two shapes: a mark in front of the amount ("COL$ 149.916",
   // "COP 149.916") and a code behind it ("149.916 COP").
+  //
+  // A plain space only groups digits when the reading is safe: behind a code
+  // ("1 299 EUR"), or with two groups or more ("COP 1 299 000"). In "$12 640
+  // sold" the 640 may well be a separate number, so that is left alone rather
+  // than read as either 12 or 12640.
   //   1 mark   2 digits 3 decimal separator 4 fraction   (mark in front)
   //   5 digits 6 decimal separator 7 fraction 8 code   (code behind)
   function moneyRe() {
@@ -1307,11 +1435,14 @@
     const codes = MONEY_CODES.slice().sort(byLen);
     const markAlt = syms.map(markPattern).concat(codes.map(escapeRe)).join("|");
     const codeAlt = codes.map(escapeRe).join("|");
-    const num = "\\d{1,3}(?:[" + GROUP_SEPS + "]\\d{3})+|\\d+";
-    const frac = "(?:([.,])(\\d{1,2}))?";
+    const tight = GROUP_SEPS.replace(" ", "");
+    const num = "\\d{1,3}(?:[" + tight + "]\\d{3})+|\\d{1,3}(?: \\d{3}){2,}|\\d+";
+    const numBehind = "\\d{1,3}(?:[" + GROUP_SEPS + "]\\d{3})+|\\d+";
+    const frac = "(?:(?:([.,])|\\s*" + CENTS + ")(\\d{1,2}))";
+    const end = "(?!\\d|[.,]\\d|" + GLUE + "|\\s*" + CENTS + ")";
     moneyReCache = new RegExp(
-      "(?<![A-Za-z0-9])(" + markAlt + ")\\s?(" + num + ")" + frac + "(?!\\d)" +
-      "|(?<![A-Za-z0-9.,])(" + num + ")" + frac + "\\s?(" + codeAlt + ")(?![A-Za-z0-9])",
+      "(?<![A-Za-z0-9])(" + markAlt + ")\\s?(" + num + ")(?:" + frac + "|(?! \\d{3}(?!\\d)))" + end +
+      "|(?<![A-Za-z0-9.," + GLUE + CENTS + "])(" + numBehind + ")" + frac + "?\\s?(" + codeAlt + ")(?![A-Za-z0-9])",
       "g"
     );
     return moneyReCache;
@@ -1342,7 +1473,8 @@
     const groupSep = gm ? gm[0] : null;
     if (groupSep && !pageGroupSep) pageGroupSep = groupSep;
     return {
-      start: m.index, end: m.index + m[0].length, full: m[0],
+      start: m.index, end: m.index + m[0].length,
+      full: m[0].replace(new RegExp("\\s*" + CENTS), "."), // "$12" + raised "99" is $12.99
       mark: mark.trim(), suffix: (suffix || "").trim(),
       spaced: /^\s/.test(afterMark),
       spacedSuffix: front ? true : /\s$/.test(beforeCode),
@@ -1351,6 +1483,17 @@
         : String(suffix || "").toUpperCase(),
       value, hasFrac: !!fracTok, groupSep, decSep: decSep || null,
     };
+  }
+
+  // "$1.5 million" and "$3.5M" are not prices of $1.50 and $3.50, so rounding
+  // them to the next whole unit would add half a million. Tests the text right
+  // after an amount, allowing for a range that shares the word ("$1.5-2 million").
+  const SCALE_WORD = "(?:thousand|million|billion|trillion|mill(?:ion|[oó]n|ones|iard)|mil|mio|mrd|mln|mn|bn|tn)s?";
+  const SCALED_RE = new RegExp(
+    "^(?:\\s?(?:[-\u2010-\u2015\u2212]|to)\\s?[$\u20AC\u00A3\u00A5]?[\\d.,]*\\d)?" +
+    "(?:[\\s-]?" + SCALE_WORD + "\\.?(?![\\w])|[KkMmBbTt](?![\\w-])|\\s[KMB](?![\\w-]))");
+  function isScaled(after) {
+    return SCALED_RE.test(after) || SCALED_RE.test(after.toLowerCase());
   }
 
   function moneyMatches(text) {
@@ -1603,6 +1746,36 @@
   // ---------------------------------------------------------------
   // Candidate detection
   // ---------------------------------------------------------------
+  // Two numbers sharing one unit. Rendered like a dimension list, with the
+  // page's own separator between them. Returns null when the pair does not
+  // read as a range, which leaves the second number to convert by itself.
+  function rangeCandidate(text, m) {
+    const [full, aSrc, degree, sepSrc, bSrc, unitText] = m;
+    const unit = findUnit(unitText);
+    if (!unit) return null;
+    const temp = !!unit.allowNegative;
+    const a = parseQuantity(aSrc), b = parseQuantity(bSrc);
+    if (!isFinite(a) || !isFinite(b) || (degree && !temp)) return null;
+    if (!startOk(text, m.index) || afterCurrency(text, m.index)) return null;
+    const before = text.slice(0, m.index);
+    const word = sepSrc.trim().toLowerCase();
+    const dash = !/[a-z]/.test(word);
+    if (dash && /\d\s?[-\u2010-\u2015]$/.test(before)) return null; // "555-123-10 ft"
+    if (word === "and" && !/\bbetween\s+$/i.test(before)) return null;
+    if (!temp) {
+      if (a < 0 || b < 0) return null;
+      // Falling pairs are rarely ranges: "9-5 lb", or the year in "in 2019 to
+      // 5 feet". "10 to 5 miles" is, so words allow a modest drop.
+      const year = /^(?:19|20)\d\d$/.test(aSrc);
+      if (a >= b && (dash || year || b <= 0 || a / b > 10)) return null;
+    }
+    return {
+      start: m.index, end: m.index + full.length, full, kind: "unit", value: a,
+      dim: true, dimValues: [a, b], joiner: dash ? sepSrc : " " + word + " ",
+      unit, unitText: (unitText || "").trim(),
+    };
+  }
+
   // A candidate: {start, end, full, kind:"unit"|"price", display, forced}
   function regexCandidates(text) {
     const out = [];
@@ -1613,7 +1786,7 @@
     // that still need to re-apply on reload.
     if (settings.priceRounding || bucket(false).forcePrice.length) {
       for (const mm of moneyMatches(text)) {
-        if (!isFinite(mm.value)) continue;
+        if (!isFinite(mm.value) || isScaled(text.slice(mm.end, mm.end + 40))) continue;
         out.push({
           start: mm.start, end: mm.end, full: mm.full, kind: "price", value: mm.value,
           symbol: mm.mark, suffix: mm.suffix, code: mm.code,
@@ -1626,13 +1799,34 @@
 
     UNIT_RE.lastIndex = 0;
     while ((m = UNIT_RE.exec(text)) !== null) {
-      const [full, intPart, decPart, fracNum, fracDen, unitText] = m;
+      const unitText = m[2];
+      let start = m.index, qty = m[1];
       const unit = findUnit(unitText);
       if (!unit) continue;
-      const value = parseValue(intPart, decPart, fracNum, fracDen);
-      if (!isFinite(value)) continue;
+      // An en dash or a typographic minus is only a sign on a temperature, and
+      // not when it follows another number ("20 \u201330 \u00B0F" is a range).
+      // Elsewhere it is the page's punctuation. A plain "-" keeps meaning minus.
+      if (/^[\u2212\u2013]/.test(qty) &&
+          (!unit.allowNegative || /\d\s*$/.test(text.slice(0, start)))) {
+        start++;
+        qty = qty.slice(1);
+      }
+      const value = parseQuantity(qty);
+      if (!isFinite(value) || !startOk(text, start) ||
+          (/[/\u2044]/.test(qty) && afterCurrency(text, start))) {
+        UNIT_RE.lastIndex = m.index + 1; // a shorter match may still be good
+        continue;
+      }
       if (value < 0 && !unit.allowNegative) continue;
-      out.push({ start: m.index, end: m.index + full.length, full, kind: "unit", value, unit, unitText: (unitText || "").trim() });
+      const end = m.index + m[0].length;
+      out.push({ start, end, full: text.slice(start, end), kind: "unit", value, unit, unitText: (unitText || "").trim() });
+    }
+
+    RANGE_RE.lastIndex = 0;
+    while ((m = RANGE_RE.exec(text)) !== null) {
+      const c = rangeCandidate(text, m);
+      if (c) out.push(c);
+      else RANGE_RE.lastIndex = m.index + 1;
     }
 
     // Compound feet+inches: 5'10" → expressed as total feet so the feet
@@ -1644,8 +1838,11 @@
     while ((m = HEIGHT_RE.exec(text)) !== null) {
       const full = m[0];
       const ft = parseFloat(m[1]);
-      const ins = parseFloat(m[2]);
-      if (!isFinite(ft) || !isFinite(ins)) continue;
+      const ins = parseQuantity(m[2]);
+      if (!isFinite(ft) || !isFinite(ins) || !startOk(text, m.index)) {
+        HEIGHT_RE.lastIndex = m.index + 1;
+        continue;
+      }
       out.push({
         start: m.index, end: m.index + full.length, full, kind: "unit",
         value: ft + ins / 12, unit: feetUnit, unitText: "′",
@@ -1655,17 +1852,18 @@
     // Dimension lists: "4 x 3 x 1 in" share one trailing unit across all
     // numbers, so convert each (overlap resolution prefers this over the lone
     // "1 in" match because it starts earlier and is longer).
-    for (const DIM_RE of [DIM_RE_X, DIM_RE_BY]) {
+    for (const [DIM_RE, SEP] of [[DIM_RE_X, /\s*[x×]\s*/i], [DIM_RE_BY, /\s*by\s*/i]]) {
       DIM_RE.lastIndex = 0;
       while ((m = DIM_RE.exec(text)) !== null) {
         const full = m[0];
-        const unitText = m[3];
+        const unitText = m[2];
         const unit = findDimUnit(unitText);
         if (!unit) continue;
-        const nums = (m[1] + m[2]).match(/-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?/g);
-        if (!nums || nums.length < 2) continue;
-        const values = nums.map((n) => parseFloat(n.replace(/,/g, "")));
-        if (values.some((v) => !isFinite(v))) continue;
+        const values = m[1].split(SEP).map(parseQuantity);
+        if (values.length < 2 || values.some((v) => !isFinite(v)) || !startOk(text, m.index)) {
+          DIM_RE.lastIndex = m.index + 1;
+          continue;
+        }
         out.push({
           start: m.index, end: m.index + full.length, full, kind: "unit",
           value: values[0], dim: true, dimValues: values, unit, unitText: (unitText || "").trim(),
@@ -1794,11 +1992,15 @@
     if (c.dim && c.dimValues) {
       const parts = c.dimValues.map((n) => v.fmt(v.toMetric(n)));
       const labels = parts.map((p) => p.split("\u00A0")[1] || "");
-      if (labels.every((l) => l === labels[0])) {
-        const nums = parts.map((p) => p.split("\u00A0")[0]);
-        return nums.join(" × ") + "\u00A0" + labels[0];
+      const same = labels.every((l) => l === labels[0]);
+      let joiner = c.joiner || " × ";
+      // A dash next to a minus sign, or between two units, needs more room.
+      if (c.joiner && !/[a-z]/.test(joiner)) {
+        if (parts.some((p) => p[0] === "-")) joiner = " to ";
+        else if (!same) joiner = " " + joiner.trim() + " ";
       }
-      return parts.join(" × ");
+      if (same) return parts.map((p) => p.split("\u00A0")[0]).join(joiner) + "\u00A0" + labels[0];
+      return parts.join(joiner);
     }
     return v.fmt(v.toMetric(c.value));
   }
@@ -1888,7 +2090,8 @@
   function isSkippable(node) {
     let el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
     while (el) {
-      if (SKIP_TAGS.has(el.tagName)) return true;
+      // Upper-cased because SVG and MathML elements report lowercase names.
+      if (SKIP_TAGS.has(String(el.tagName).toUpperCase())) return true;
       if (el.isContentEditable) return true;
       if (el.classList && el.classList.contains(MARK_CLASS)) return true;
       if (el.hasAttribute && el.hasAttribute(UI_ATTR)) return true;
@@ -1906,7 +2109,8 @@
     const span = document.createElement("span");
     span.className = MARK_CLASS;
     span.textContent = c.display;
-    span.setAttribute("data-original", c.full.trim());
+    const original = c.full.replace(/\u2028/g, " ").trim(); // runText()'s stand-in for a space
+    span.setAttribute("data-original", original);
     span.setAttribute("data-kind", c.kind);
     // Record a re-applied "convert as" unit so the hover panel highlights it.
     if (c.forceUnitId) span.setAttribute("data-variant", c.forceUnitId);
@@ -1914,7 +2118,7 @@
     if (c.wordId) span.setAttribute("data-word", c.wordId);
     span.setAttribute("tabindex", "0");
     span.setAttribute("role", "button");
-    span.setAttribute("aria-label", `${c.display}, originally ${c.full.trim()}, activate to review`);
+    span.setAttribute("aria-label", `${c.display}, originally ${original}, activate to review`);
     wireHover();
     return span;
   }
@@ -1937,22 +2141,90 @@
     for (const child of node.childNodes) gatherTextNodes(child, out);
   }
 
+  // Whether two neighbouring text nodes are one piece of text with no element
+  // between them. Frameworks and highlighters split text like that, so digits
+  // meeting there really are one number.
+  function sameText(a, b) {
+    if (a.parentNode !== b.parentNode) return false;
+    for (let n = a.nextSibling; n && n !== b; n = n.nextSibling) {
+      if (n.nodeType === Node.ELEMENT_NODE) return false;
+    }
+    return true;
+  }
+  // Whether `next` holds the cents of the price ending in `prev`: exactly two
+  // digits, on the same line, touching the whole amount or set smaller.
+  function isCentsPart(prev, next, spaced) {
+    if (!/^\s*\d\d\s*$/.test(next.nodeValue || "")) return false;
+    const a = prev.parentElement, b = next.parentElement;
+    if (!a || !b) return false;
+    if (b.closest("sup")) return true;
+    if (!spaced) return !apartOnScreen(prev, next, 0.5);
+    try {
+      return parseFloat(getComputedStyle(b).fontSize) < 0.85 * parseFloat(getComputedStyle(a).fontSize);
+    } catch (e) { return false; }
+  }
+  // Whether the end of `prev` and the start of `next` are visibly apart, though
+  // no space is written between them (padding, a new line, a table-like layout).
+  // `slack` widens the gap that still counts as touching, in line heights.
+  function apartOnScreen(prev, next, slack) {
+    try {
+      const box = (n, from) => {
+        const r = document.createRange();
+        r.setStart(n, from);
+        r.setEnd(n, from + 1);
+        return r.getBoundingClientRect();
+      };
+      const a = box(prev, prev.nodeValue.trimEnd().length - 1), b = box(next, next.nodeValue.search(/\S/));
+      if (!a.width || !b.width) return false;
+      return b.left - a.right > Math.max(2, (slack || 0) * a.height) || b.top >= a.bottom - 1 || b.bottom <= a.top + 1 || b.right < a.left;
+    } catch (e) { return false; }
+  }
+  // Join a run's text nodes into one string, with map[i] = [textNode, offset]
+  // for each character. Where digits of two different elements meet, joining
+  // them would invent a number ("$12" + raised "99" is not $1299), so a marker
+  // that no number can span goes between: CENTS for a price's cents, a space
+  // when the two are visibly apart, GLUE when there is no telling. Markers have
+  // a null map entry. A written space between two elements becomes a line
+  // separator, which still counts as whitespace but never as digit grouping.
+  function runText(tnodes) {
+    let text = "";
+    const map = [];
+    let prev = null; // last text node that contributed a visible character
+    for (const tn of tnodes) {
+      if (tn.tagName === "BR") { text += " "; map.push([tn, 0]); prev = null; continue; }
+      const v = tn.nodeValue || "";
+      const tail = /\d(\s*)$/.exec(text);
+      const head = /^(\s*)\d/.exec(v);
+      if (prev && tail && head && !sameText(prev, tn)) {
+        const spaced = !!(tail[1] || head[1]);
+        const priced = /(?:[$\u20AC\u00A3\u00A5\u20B1\u20A9\u20B9]|\b[A-Z]{3})\s*\d[\d.,\u00A0\u202F]*\s*$/.test(text) &&
+          !/[.,]\d{1,2}\s*$/.test(text);
+        if (priced && isCentsPart(prev, tn, spaced)) {
+          text += CENTS; map.push(null);
+        } else if (!spaced) {
+          text += apartOnScreen(prev, tn) ? "\u2028" : GLUE; map.push(null);
+        } else if (tail[1]) {
+          text = text.slice(0, -1) + "\u2028";
+        } else {
+          text += "\u2028"; map.push(null);
+        }
+      }
+      for (let i = 0; i < v.length; i++) { text += v[i]; map.push([tn, i]); }
+      if (/\S/.test(v)) prev = tn;
+    }
+    return { text, map };
+  }
+
   // Process one inline run (a list of text nodes / inline elements in order).
   function processRun(runNodes) {
     const tnodes = [];
     for (const node of runNodes) gatherTextNodes(node, tnodes);
     if (tnodes.length === 0) return;
 
-    let text = "";
-    const map = []; // map[i] = [textNode, offsetInNode]
-    for (const tn of tnodes) {
-      if (tn.tagName === "BR") { text += " "; map.push([tn, 0]); continue; }
-      const v = tn.nodeValue || "";
-      for (let i = 0; i < v.length; i++) { text += v[i]; map.push([tn, i]); }
-    }
+    const { text, map } = runText(tnodes);
     if (text.length < 2) return;
 
-    const hasDigit = /\d/.test(text);
+    const hasDigit = NUMERIC_RE.test(text);
     // Word substitutions need no number, so they run independently of the
     // numeric pipeline (and even on runs that contain no digit at all).
     const words = (anyWordSubOn() && WORD_TEST_RE.test(text)) ? wordCandidates(text) : [];
@@ -1988,7 +2260,9 @@
       if (!v || v.money) return;
       label = "auto:" + v.id; unitId = v.id;
     }
-    logTrainingExample(label, c.full, contextText, { tier: "auto", unitId: unitId });
+    // Put back what runText()'s markers stand for, so the span is found in it.
+    const ctx = contextText.replace(/\s*\u2064/g, ".").replace(/\u2063/g, "").replace(/\u2028/g, " ");
+    logTrainingExample(label, c.full.replace(/\u2028/g, " "), ctx, { tier: "auto", unitId: unitId });
   }
 
   // Snapshot the text styling of the match's context (and inline child styles)
@@ -2169,7 +2443,7 @@
   function processTextNode(textNode) {
     const text = textNode.nodeValue;
     if (!text || text.length < 2) return;
-    if (!/\d/.test(text) && !(anyWordSubOn() && WORD_TEST_RE.test(text))) return;
+    if (!NUMERIC_RE.test(text) && !(anyWordSubOn() && WORD_TEST_RE.test(text))) return;
     if (isSkippable(textNode)) return;
     processRun([textNode]);
   }
@@ -2251,6 +2525,16 @@
     }
   }
 
+  // The text that follows a node inside its block, as the page wrote it.
+  function textAfter(node) {
+    const w = document.createTreeWalker(blockAncestor(node), NodeFilter.SHOW_TEXT, null);
+    let out = "", n;
+    while ((n = w.nextNode()) && out.length < 40) {
+      if (!node.contains(n) && (node.compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING)) out += n.nodeValue || "";
+    }
+    return out;
+  }
+
   function tryRewriteSplitPrice(wrapper) {
     // Collect this wrapper's text nodes. `full` = a contiguous complete price
     // found anywhere inside (e.g. an offscreen copy) = reliable value. A price
@@ -2293,6 +2577,7 @@
     if (bucket(false).block.some((r) => occMatchesNode(r, priceStr, wrapper))) return false;
     const forced = bucket(false).forcePrice.some((r) => occMatchesNode(r, priceStr, wrapper));
     if (!settings.priceRounding && !forced) return false;
+    if (isScaled(textAfter(wrapper))) return false; // "$3.5" split up, then "M"
     const disp = renderDisplay({
       kind: "price", value, symbol: info.mark, suffix: info.suffix, code: info.code,
       spaced: info.spaced, spacedSuffix: info.spacedSuffix,
@@ -2403,7 +2688,7 @@
         const slice = (node.nodeValue || "").slice(startOff, endOff);
         for (let i = 0; i < slice.length; i++) { text += slice[i]; map.push([node, startOff + i]); }
       }
-      if (!text || !/\d/.test(text)) return [];
+      if (!text || !NUMERIC_RE.test(text)) return [];
 
       // Candidates matching the chosen unit; fall back to bare numbers.
       let candidates = proposeSpans(text).filter(c =>
@@ -4253,7 +4538,7 @@
   // substitutions are on, a substitutable word), in a direct text node or an
   // inline child. Blocks with neither are never observed or scanned.
   function wantsScan(s) {
-    return /\d/.test(s) || (anyWordSubOn() && WORD_TEST_RE.test(s));
+    return NUMERIC_RE.test(s) || (anyWordSubOn() && WORD_TEST_RE.test(s));
   }
   function ownsRun(el) {
     for (const node of el.childNodes) {

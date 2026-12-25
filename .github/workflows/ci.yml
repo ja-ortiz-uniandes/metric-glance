@@ -11,11 +11,13 @@ on:
     branches: [main]
     paths:
       - "extension/**"
+      - "collect/**"
       - "test/**"
       - ".github/workflows/ci.yml"
   pull_request:
     paths:
       - "extension/**"
+      - "collect/**"
       - "test/**"
       - ".github/workflows/ci.yml"
   workflow_dispatch:
