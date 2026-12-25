@@ -42,7 +42,7 @@
   // The policy version packaged with THIS build. Must equal the
   // <meta name="mg-privacy-version"> content in docs/privacy.html at release
   // time; bump both together when the policy text changes.
-  const CURRENT_PRIVACY_VERSION = "2026-06-23";
+  const CURRENT_PRIVACY_VERSION = "2026-12-24";
 
   const ALARM = "mg-privacy-check";
   const PERIOD_MIN = 1440; // once a day
@@ -120,6 +120,7 @@
 
       const remote = parseVersion(html);
       if (!remote) return; // no marker: nothing reliable to compare
+      await setLocal({ mgPrivacyCheckedAt: Date.now() });
 
       // Seed the baseline from the shipped version on first run, so a policy
       // that changed after packaging is still caught on the first fetch.
@@ -143,15 +144,29 @@
     }
   }
 
+  // This page is unloaded and started again many times an hour. The time of the
+  // last completed check is kept in storage so that it still runs once a day; a
+  // failed one is not recorded, so it is tried again at the next start.
+  async function checkIfDue() {
+    const { mgPrivacyCheckedAt } = await getLocal({ mgPrivacyCheckedAt: 0 });
+    const since = Date.now() - mgPrivacyCheckedAt;
+    if (since >= 0 && since < PERIOD_MIN * 60000 * 0.9) return;
+    await runCheck();
+  }
+
   // --- scheduling ---------------------------------------------------------
   if (ext.alarms && ext.alarms.create) {
-    ext.alarms.create(ALARM, { delayInMinutes: 1, periodInMinutes: PERIOD_MIN });
+    // Creating an alarm that exists restarts its countdown, so only create it
+    // when it is missing.
+    Promise.resolve(ext.alarms.get(ALARM)).then((a) => {
+      if (!a) ext.alarms.create(ALARM, { delayInMinutes: PERIOD_MIN, periodInMinutes: PERIOD_MIN });
+    });
     if (ext.alarms.onAlarm) {
-      ext.alarms.onAlarm.addListener((a) => { if (a && a.name === ALARM) runCheck(); });
+      ext.alarms.onAlarm.addListener((a) => { if (a && a.name === ALARM) checkIfDue(); });
     }
   }
   // A nudge shortly after the (non-persistent) background page wakes.
-  setTimeout(runCheck, STARTUP_DELAY_MS);
+  setTimeout(checkIfDue, STARTUP_DELAY_MS);
 
   // Clicking the system notification opens the policy and clears the notice.
   if (ext.notifications && ext.notifications.onClicked) {

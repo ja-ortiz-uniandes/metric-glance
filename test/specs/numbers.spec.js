@@ -81,6 +81,51 @@ test.describe("choice of unit", () => {
   ]);
 });
 
+test.describe("quote marks and angles", () => {
+  cases([
+    ['He said "I am 25" today', 'He said "I am 25" today'],
+    ["'Apollo 13' flew", "'Apollo 13' flew"],
+    ['"pages 5-10" of it', '"pages 5-10" of it'],
+    ["40\u00B0 26' 46\" N", "40\u00B0 26' 46\" N"],
+    ['a 25" screen', "a 64 cm screen"],
+    ['"it is 25" wide"', '"it is 64 cm wide"'],
+    ["it's 6' tall", "it's 1.8 m tall"],
+    ["he is 5'10\"", "he is 1.8 m"],
+  ]);
+});
+
+test.describe("square units", () => {
+  cases([
+    ["10 yd\u00B2", "8.4 m\u00B2"],
+    ["10 yd<sup>2</sup>", "8.4 m\u00B2"],
+    ["10 square yards", "8.4 m\u00B2"],
+    ["10 yards", "9.1 m"],
+    ["10 miles\u00B2", "10 miles\u00B2"],
+  ]);
+});
+
+test.describe("numbers in neighbouring elements", () => {
+  cases([
+    ["<span>2</span><span>10 lb</span>", "210 lb"], // touching: no telling, so left alone
+    ["<span>10</span> <span>lb</span>", "4.5 kg"],
+  ]);
+});
+
+test("reads neighbouring numbers apart when the page shows them apart", async ({ page }) => {
+  await loadMarkup(page, '<p id="t"><span>2</span><span style="margin-left:20px">10 lb</span></p>');
+  await expect(page.locator("#t " + MARK)).toHaveText("4.5 kg");
+});
+
+test("uses a decimal comma when dots group the thousands", async ({ page }) => {
+  await loadMarkup(page, '<p id="a">3000 mph</p><p id="b">5 miles and 5 lb</p><p id="c">60 \u00B0F</p>',
+    { settings: { thousandsSeparator: "." } });
+  await expect(page.locator("#a " + MARK)).toHaveText("4.828 km/h");
+  expect(await visibleText(page, "#b")).toBe("8 km and 2,3 kg");
+  expect(await visibleText(page, "#c")).toBe("15,6 \u00B0C");
+  await page.locator("#a " + MARK).click();
+  await expect(page.locator(".mg-popover")).toContainText("1 mph = 1.609");
+});
+
 test("leaves text inside a drawing alone", async ({ page }) => {
   await loadMarkup(page, '<svg width="300" height="60"><text id="t" x="5" y="30">10 miles</text></svg><p id="ready">10 miles</p>');
   await expect(page.locator("#ready " + MARK)).toHaveCount(1);

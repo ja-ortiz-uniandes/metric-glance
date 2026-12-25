@@ -59,7 +59,7 @@
       try {
         if (action.setBadgeText) action.setBadgeText({ text: off ? "OFF" : "", tabId: tab.id });
         if (action.setBadgeBackgroundColor) action.setBadgeBackgroundColor({ color: "#b42318", tabId: tab.id });
-        if (action.setTitle) action.setTitle({ tabId: tab.id, title: off ? "Metric Glance (off on this site) — click to re-enable" : "Metric Glance (on) — click to disable on this site" });
+        if (action.setTitle) action.setTitle({ tabId: tab.id, title: off ? "Metric Glance is off on this site. Click for options." : "Metric Glance is on. Click for options." });
       } catch (e) { /* tab gone */ }
     });
   }

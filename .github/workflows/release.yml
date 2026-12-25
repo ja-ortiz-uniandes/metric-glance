@@ -10,6 +10,9 @@ name: Release
 #   AMO_JWT_SECRET  - the matching "JWT secret"
 # These are NOT the same as the HMAC secret in mg-uploader.js; keep them out of
 # source control.
+#
+# web-ext is pinned here and in maintenance.yml, because it runs next to those
+# secrets. Raise it by hand, to a version at least a week old.
 
 on:
   push:
@@ -43,7 +46,7 @@ jobs:
           fi
 
       - name: Lint the extension
-        run: npx --yes web-ext lint --source-dir extension
+        run: npx --yes web-ext@10.10.0 lint --source-dir extension
 
       # Build the unsigned source archive (manifest.json at the archive root),
       # the same layout build-zip.ps1 produces locally. This is what gets
@@ -60,7 +63,7 @@ jobs:
           WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
           WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: |
-          npx --yes web-ext sign \
+          npx --yes web-ext@10.10.0 sign \
             --channel listed \
             --source-dir extension \
             --artifacts-dir web-ext-artifacts

@@ -8,7 +8,7 @@
        compares this value against the version it last saw; a change triggers
        an in-browser notice. Bump it (to the new "Last updated" date) whenever
        the policy text changes. See extension/mg-privacy-watch.js. -->
-  <meta name="mg-privacy-version" content="2026-06-23" />
+  <meta name="mg-privacy-version" content="2026-12-24" />
   <style>
     body {
       font: 16px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -33,7 +33,7 @@
 <body>
 
 <h1>Metric Glance Privacy Policy</h1>
-<p class="meta">Effective June 19, 2026 &middot; Last updated June 23, 2026</p>
+<p class="meta">Effective June 19, 2026 &middot; Last updated December 24, 2026</p>
 
 <p>Metric Glance converts imperial units and prices inline on pages you visit. All conversion and detection work happens locally in your browser. This policy describes the optional data collection feature that helps improve the detection model.</p>
 
@@ -120,7 +120,7 @@
 </table>
 
 <h2>The install ID</h2>
-<p>On first install the extension generates a random UUID and stores it in extension storage. This identifier is included with every upload. It is not linked to your browser account, Firefox profile, or any personal information. It is used only to deduplicate incoming records on the server and to enforce a daily upload cap per installation.</p>
+<p>The first time the extension uploads data, it generates a random UUID and stores it in extension storage. If you never turn on data sharing, no ID is created. This identifier is included with every upload. It is not linked to your browser account, Firefox profile, or any personal information. It is used only to deduplicate incoming records on the server and to enforce a daily upload cap per installation.</p>
 
 <h2>What is not collected</h2>
 <ul>
@@ -138,7 +138,7 @@
 <p>Records are kept only as long as they are useful for training and evaluating the detection model, and are deleted when they are no longer needed for that purpose.</p>
 
 <h2>How to opt out</h2>
-<p>Turn off "Help improve detection" in extension Preferences at any time; uploads stop immediately. To delete all locally saved examples, click Clear in the "Your corrections" section of Preferences. Records already sent to the server cannot be recalled, as they are not linked to any personal identifier that could be used to find them.</p>
+<p>Turn off "Help improve detection" in extension Preferences at any time; uploads stop immediately. To delete all locally saved examples, click Clear in the "Your corrections" section of Preferences. Turning sharing off does not remove records already sent: they stay on the server, stored with the install ID described above, until they are deleted as described under Retention.</p>
 
 <h2>Changes to this policy</h2>
 <p>This privacy policy may change over time. If we change what data is collected or how it is used, we will update this page, revise the "Last updated" date above, and the extension version notes will describe the change. The extension also checks this page periodically and shows a notice in your browser when the policy has changed, so you do not have to check back manually. Continued use of the data sharing feature after a change means the updated policy applies; you can turn data sharing off at any time in Preferences.</p>

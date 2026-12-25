@@ -10,7 +10,7 @@ The extension also ships an off-device data pipeline: it logs labeled training e
 
 - Repo: `github.com/ja-ortiz-uniandes/metric-glance`, branch `main`
 - Local path: `C:\Users\joral\Git projects\metric-glance` (Windows; LF->CRLF git warnings are harmless)
-- Current version: `0.48.1`
+- Current version: see `extension/manifest.json`
 - Contact: `metric.glance@proton.me`
 - No build step. Plain JavaScript throughout.
 - Outstanding work lives in `TODO.md` at repo root (encrypted with git-age; repo is public).
@@ -81,7 +81,7 @@ docs/               Live demo/test page published via GitHub Pages from /docs
    - `seen` tier: logged only when `settings.logSamples === true`. Records entries the user hovered but did not correct.
    - `auto` tier: logged only when `settings.logSamples === true`. A random sample (12%) of correct auto-detections, for dataset balance.
 
-2. `mg-uploader.js` runs in the background (alongside `background.js`) and uploads batches to the Worker. It only transmits when `settings.shareData === true`. It is completely inert otherwise.
+2. `mg-uploader.js` runs in the background (alongside `background.js`) and uploads batches to the Worker. It only transmits when the Firefox `websiteContent` data-collection permission is granted. It is completely inert otherwise.
 
 3. The Worker validates, deduplicates, and stores records in D1.
 
@@ -90,7 +90,7 @@ docs/               Live demo/test page published via GitHub Pages from /docs
 Both default to `false` in `DEFAULT_SETTINGS` (converter.js) and `DEFAULTS` (options.js). The welcome page defaults both to `true` for new users.
 
 - `logSamples`: whether to log the `seen` and `auto` tiers locally
-- `shareData`: whether to upload stored records to the backend
+- `shareData`: a mirror of the Firefox `websiteContent` permission, for the UI. The permission is what decides whether records are uploaded; setting this key by itself does nothing, and it is put back in line with the permission
 
 ### Keep the privacy policy in sync (REQUIRED)
 
@@ -113,7 +113,7 @@ The marker and `CURRENT_PRIVACY_VERSION` must always be equal at release time. T
 
 - HMAC-SHA256 over `timestamp + "." + rawBody`, plus a +/- 5 min timestamp window
 - Strict server-side per-record validation
-- Per-install daily cap (2000 rows / 24h via D1 COUNT query). A batch that does not fit in what is left is refused whole with a 429, never stored in part
+- Per-install daily cap (2000 rows / 24h via D1 COUNT query). A batch that does not fit in what is left is refused whole with a 429 that carries `room`, the number that still fits; the uploader then sends that many and keeps the rest
 - UNIQUE `dedup_key` makes client retries idempotent
 - The secret ships in the extension and is extractable (acknowledged). Defense is layered validation and human review before any fine-tune.
 
@@ -186,10 +186,10 @@ layout that matters here (`elementFromPoint`, `getBoundingClientRect`), and
 neither engine can load an MV2 extension under Playwright anyway.
 
 **Covered:** detection, DOM rewriting, price rounding, Smart Picker, undo, and
-(in Node, with fake storage and database) the training store, `mg-uploader.js`
-and the Worker.
+(in Node, with fake storage and database) the training store, `mg-uploader.js`,
+the Worker, and the schedule of `mg-privacy-watch.js`.
 **Not covered, still manual in Firefox:** the manifest, `background.js`,
-`mg-privacy-watch.js`, the options and welcome pages.
+the rest of `mg-privacy-watch.js`, the options and welcome pages.
 
 When fixing a detection or picker bug, add a fixture with the real markup that
 broke and check the test fails before the fix. See `test/README.md`.
@@ -205,8 +205,9 @@ Open the background page console (click Inspect on the Metric Glance row in abou
 // Force an upload cycle
 await browser.runtime.sendMessage({ type: "mg-upload-now" })
 
-// Force-enable sharing without going through Preferences
-await browser.storage.local.set({ shareData: true })
+// Sharing needs the Firefox permission: about:addons -> Metric Glance ->
+// Permissions and data. Check it with:
+await browser.permissions.contains({ data_collection: ["websiteContent"] })
 ```
 
 ### Backend commands (run from collect/)

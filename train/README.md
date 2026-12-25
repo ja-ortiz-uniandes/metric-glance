@@ -9,9 +9,13 @@ model, and exports it to ONNX for the `proposeSpans()` seam in
 
 ```bash
 # from train/
-uv sync
-uv run jupyter notebook classifier.ipynb
+uv sync --frozen
+uv run --frozen --with notebook jupyter notebook classifier.ipynb
 ```
+
+`--frozen` installs exactly what `uv.lock` says. Without it uv updates the lock
+file first and drops its minimum package age, which only the maintenance
+workflow passes in.
 
 ## What the notebook does
 
@@ -24,7 +28,8 @@ Sections, in run order:
    (trusted install 5x, corrected 3x, seen 1x, auto 0.5x).
 3. **Explore the labels**: aggregate-only counts and plots.
 4. **Prepare features**: target `y` is the `unit_id`, or `__none__` for
-   `not_a_conversion` rows; text feature is `before_ctx [ span ] after_ctx`;
+   `not_a_conversion` rows (`price:step1`, `price:step1000`, ... all count as
+   `price`); text feature is `before_ctx [ span ] after_ctx`;
    stratified 80/20 split.
 5. **Train**: TF-IDF (word 1-2 grams, single-character tokens kept) +
    multinomial logistic regression, fit with the sample weights. Prints
@@ -79,7 +84,7 @@ cloning, activate it once:
 
 ```bash
 # from train/
-uv run python -m nbstripout --install --attributes ../.gitattributes
+uv run --frozen python -m nbstripout --install --attributes ../.gitattributes
 ```
 
 Without this step git still sees the `*.ipynb filter=nbstripout` rule in

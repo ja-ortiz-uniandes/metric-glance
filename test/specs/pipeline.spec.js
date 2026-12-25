@@ -114,9 +114,60 @@ test("sends a smaller batch when the server says it is too large", async () => {
   expect(stored.mgTraining.corrected.length + server.rows.length).toBe(80);
 });
 
-test("near the daily cap nothing is deleted that was not stored", async () => {
+test("near the daily cap it sends what fits and keeps the rest", async () => {
   const stored = { mgTraining: { corrected: Array.from({ length: 100 }, (_, i) => record(i)), seen: [], auto: [] } };
   const server = worker(1950);
   await upload(stored, server);
-  expect(stored.mgTraining.corrected.length + server.rows.length).toBe(100);
+  expect(server.rows).toHaveLength(50);
+  expect(stored.mgTraining.corrected.map((r) => r._uid)).toEqual(Array.from({ length: 50 }, (_, i) => i + 50));
+});
+
+test("at the daily cap it keeps everything and stops asking", async () => {
+  const stored = { mgTraining: { corrected: Array.from({ length: 100 }, (_, i) => record(i)), seen: [], auto: [] } };
+  const server = worker(2000);
+  expect(await upload(stored, server)).toHaveLength(1);
+  expect(server.rows).toHaveLength(0);
+  expect(stored.mgTraining.corrected).toHaveLength(100);
+});
+
+test("a restarted background page does not repeat its hourly and daily jobs", async () => {
+  const stored = { mgTraining: { corrected: Array.from({ length: 250 }, (_, i) => record(i)), seen: [], auto: [] } };
+  const server = worker(0);
+  const calls = { upload: 0, policy: 0, alarms: 0 };
+  const alarms = {};
+  const wake = async () => {
+    const timers = [];
+    const bg = background(stored, {
+      browser: { ...granted, alarms: {
+        get: async (n) => alarms[n], create: (n, a) => { alarms[n] = a; calls.alarms++; }, onAlarm: { addListener() {} },
+      } },
+      globals: {
+        setTimeout: (f) => timers.push(f),
+        fetch: async (url, init) => {
+          if (init.method === "POST") { calls.upload++; return server.fetch(url, init); }
+          calls.policy++;
+          return new Response('<meta name="mg-privacy-version" content="2026-12-24">');
+        },
+      },
+    });
+    for (const f of ["mg-training-store.js", "mg-uploader.js", "mg-privacy-watch.js"]) bg.load(f);
+    for (const f of timers) await f();
+    await later();
+  };
+  await wake();
+  expect(calls).toEqual({ upload: 3, policy: 1, alarms: 2 }); // the whole backlog, in batches
+  expect(server.rows).toHaveLength(250);
+  stored.mgTraining.corrected.push(record(999));
+  await wake();
+  await wake();
+  expect(calls).toEqual({ upload: 3, policy: 1, alarms: 2 });
+  stored.mgUploadAt -= 61 * 60000;
+  await wake();
+  expect(calls).toEqual({ upload: 4, policy: 1, alarms: 2 });
+});
+
+test("the shipped policy version matches the published page", () => {
+  const page = /name="mg-privacy-version" content="([^"]+)"/.exec(read(EXT_DIR, "..", "docs", "privacy.html"))[1];
+  const shipped = /CURRENT_PRIVACY_VERSION = "([^"]+)"/.exec(read(EXT_DIR, "mg-privacy-watch.js"))[1];
+  expect(shipped).toBe(page);
 });

@@ -19,11 +19,17 @@
   syncCard($cardLog,   true);
   syncCard($cardShare, true);
 
-  $cardLog.addEventListener("click", () => {
+  // The whole card is a click target. A click on the switch itself (which is
+  // also what a press of Space produces) already flips the checkbox, so leave
+  // those alone or the two cancel out.
+  const onSwitch = (e) => !!e.target.closest(".toggle");
+  $cardLog.addEventListener("click", (e) => {
+    if (onSwitch(e)) return;
     $togLog.checked = !$togLog.checked;
     syncCard($cardLog, $togLog.checked);
   });
-  $cardShare.addEventListener("click", () => {
+  $cardShare.addEventListener("click", (e) => {
+    if (onSwitch(e)) return;
     $togShare.checked = !$togShare.checked;
     syncCard($cardShare, $togShare.checked);
   });

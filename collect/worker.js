@@ -12,6 +12,7 @@
  *   3. Throttles per install_id per 24h. A batch that does not fit in what is
  *      left of the day is refused whole: the client deletes everything it sent
  *      when it gets ok:true, so storing only part of a batch would lose the rest.
+ *      The refusal says how much room is left, so the client can send that many.
  *   4. Inserts into D1 with a UNIQUE dedup_key (INSERT OR IGNORE), so client
  *      retries never duplicate rows.
  *
@@ -184,7 +185,9 @@ export default {
     } catch {
       return json({ ok: false, error: "db" }, 500);
     }
-    if (used + records.length > DAILY_CAP) return json({ ok: false, error: "rate_limited", inserted: 0 }, 429);
+    if (used + records.length > DAILY_CAP) {
+      return json({ ok: false, error: "rate_limited", inserted: 0, room: Math.max(0, DAILY_CAP - used) }, 429);
+    }
 
     // --- validate, build statements ---
     const insert = env.DB.prepare(

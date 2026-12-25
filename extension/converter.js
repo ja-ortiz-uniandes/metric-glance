@@ -105,7 +105,8 @@
   //
   // Every manual correction is permanent but LOCAL: stored under the current
   // hostname and anchored to the specific occurrence it was made on, by keeping
-  // a normalized window of the page text on each side. On reload it re-applies
+  // a normalized window of the page's own text on each side (what it said before
+  // any conversion, so neighbouring conversions do not change it). On reload it re-applies
   // only where the same surface appears in the same surrounding text, so it
   // never leaks to other sites, nor to other occurrences of the same text on
   // the page. Types: block (not a conversion), forceUnit (convert as a unit),
@@ -117,7 +118,7 @@
   // currency; it overrides page detection for every price on the host.
   // ---------------------------------------------------------------
   const HOST = String(location.hostname || "").trim().toLowerCase().replace(/\.$/, "");
-  const CTX_WIN = 24; // chars of surrounding context kept on each side
+  const CTX_WIN = 48; // chars of surrounding context kept on each side
   const EMPTY_BUCKET = { block: [], forceUnit: [], forcePrice: [], currency: null };
 
   function bucket(create) {
@@ -308,34 +309,69 @@
   }
 
   // --- occurrence anchoring -------------------------------------------------
-  function winBefore(text, start) { return norm(text.slice(Math.max(0, start - CTX_WIN), start)); }
-  function winAfter(text, end) { return norm(text.slice(end, end + CTX_WIN)); }
-  // A side matches when either string is a suffix/prefix of the other (the
-  // write-time and scan-time windows are gathered differently, so lengths and
-  // outer edges can differ; only the text nearest the surface must coincide).
-  function tailMatch(a, b) { if (!b) return true; if (!a) return false; return a.endsWith(b) || b.endsWith(a); }
-  function headMatch(a, b) { if (!b) return true; if (!a) return false; return a.startsWith(b) || b.startsWith(a); }
-  function occMatches(rec, surface, text, start, end) {
-    return rec.surface === surface &&
-      tailMatch(winBefore(text, start), rec.before) &&
-      headMatch(winAfter(text, end), rec.after);
+  // The page's own text on each side of a place, within its run: the stretch of
+  // text and inline elements between two blocks, which is what gets scanned.
+  // Converted neighbours count as what they said before, so a rule matches the
+  // same place whether or not the values around it are converted yet.
+  // `t` is {node}, or {from, to} as [textNode, offset] pairs.
+  function runSides(t) {
+    const isMark = (n) => n.classList && n.classList.contains(MARK_CLASS);
+    const breaks = (n) => n.nodeType === Node.ELEMENT_NODE && !isMark(n) &&
+      (isSkippable(n) || !(n.tagName === "BR" || isInlineEl(n)));
+    let top = t.node || t.from[0];
+    while (top.parentElement && isInlineEl(top.parentElement)) top = top.parentElement;
+    let first = top;
+    while (first.previousSibling && !breaks(first.previousSibling)) first = first.previousSibling;
+
+    let before = "", after = "", state = "before";
+    const add = (s) => { if (state === "before") before += s; else if (state === "after") after += s; };
+    const visit = (n) => {
+      if (n === t.node) { state = "after"; return; }
+      if (n.nodeType === Node.TEXT_NODE) {
+        const v = n.nodeValue || "";
+        const starts = t.from && n === t.from[0], ends = t.to && n === t.to[0];
+        if (starts) { add(v.slice(0, t.from[1])); state = "inside"; }
+        if (ends) { state = "after"; add(v.slice(t.to[1])); }
+        if (!starts && !ends) add(v);
+      } else if (n.nodeType === Node.ELEMENT_NODE) {
+        if (isMark(n)) {
+          const frag = originalContent.get(n);
+          add(frag ? frag.textContent : n.getAttribute("data-original") || "");
+        } else if (n.tagName === "BR") add(" ");
+        else if (!isSkippable(n)) n.childNodes.forEach(visit);
+      }
+    };
+    for (let n = first; n && (n === top || !breaks(n)); n = n.nextSibling) visit(n);
+    return { before: norm(before).slice(-CTX_WIN), after: norm(after).slice(0, CTX_WIN) };
   }
-  function blockMatch(surface, text, start, end) {
-    return bucket(false).block.some((r) => occMatches(r, surface, text, start, end));
+  // A side matches when either string is a suffix/prefix of the other (rules
+  // saved by older versions used other window lengths), comparing letters and
+  // digits only: a conversion can add a space beside itself. An empty side means
+  // the value began or ended its run, so it only matches another empty one.
+  const bare = (s) => String(s || "").replace(/[^\p{L}\p{N}]+/gu, "");
+  function tailMatch(a, b) { a = bare(a); b = bare(b); return a && b ? a.endsWith(b) || b.endsWith(a) : a === b; }
+  function headMatch(a, b) { a = bare(a); b = bare(b); return a && b ? a.startsWith(b) || b.startsWith(a) : a === b; }
+  // `sides` is a function, so the page is only read when a surface matches.
+  function occMatches(rec, surface, sides) {
+    if (rec.surface !== surface) return false;
+    const s = sides();
+    return tailMatch(s.before, rec.before) && headMatch(s.after, rec.after);
   }
-  function forcePriceMatch(surface, text, start, end) {
-    return bucket(false).forcePrice.some((r) => occMatches(r, surface, text, start, end));
+  // The place of text[start, end) in the page, given runText()'s map.
+  function sidesOf(map, start, end) {
+    let s = null;
+    return () => {
+      if (!s) {
+        const a = map[start], b = map[end - 1];
+        s = a && b ? runSides({ from: a, to: [b[0], b[1] + 1] }) : { before: "", after: "" };
+      }
+      return s;
+    };
   }
-  function forceUnitMatch(surface, text, start, end) {
-    const r = bucket(false).forceUnit.find((x) => occMatches(x, surface, text, start, end));
-    return r ? r.unitId : null;
-  }
-  // Match an occurrence given a DOM node rather than linear text+offsets, for
-  // the split-price path where the price is spread across elements.
+  // The same for a value already held by a node: a conversion, or the wrapper
+  // of a price spread across elements.
   function occMatchesNode(rec, surface, node) {
-    if (rec.surface !== norm(surface)) return false;
-    const a = anchorFor(node, surface);
-    return tailMatch(a.before, rec.before) && headMatch(a.after, rec.after);
+    return occMatches(rec, norm(surface), () => runSides({ node }));
   }
 
   // --- writing a correction (anchor computed from the live DOM) -------------
@@ -345,21 +381,9 @@
     while (el && el.parentElement && isInlineEl(el)) el = el.parentElement;
     return el || node.parentElement || node;
   }
-  // Build the {surface, before, after} anchor for a span (or wrapper) sitting in
-  // the page, by reading the surrounding text of its nearest block ancestor.
+  // The {surface, before, after} anchor for a span (or wrapper) in the page.
   function anchorFor(node, surface) {
-    let before = "", after = "", seen = false;
-    const block = blockAncestor(node);
-    try {
-      const w = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, null);
-      let t;
-      while ((t = w.nextNode())) {
-        if (node.contains ? node.contains(t) : node === t) { seen = true; continue; }
-        if (!seen) before += (t.nodeValue || "");
-        else after += (t.nodeValue || "");
-      }
-    } catch (e) { /* detached node; fall back to empty windows */ }
-    return { surface: norm(surface), before: norm(before).slice(-CTX_WIN * 2), after: norm(after).slice(0, CTX_WIN * 2) };
+    return { surface: norm(surface), ...runSides({ node }) };
   }
   function sameOcc(a, b) { return a.surface === b.surface && a.before === b.before && a.after === b.after; }
   function clearOcc(b, rec) {
@@ -579,10 +603,13 @@
       { id: "usgph", label: "Flow (US GPH → L/h)", toMetric: (v) => v * 3.785412, fmt: (v) => `${smartRound(v)}\u00A0L/h`, rate: "1 US GPH = 3.785 L/h", surfaces: /^(?!.*imp)/i },
       { id: "impgph", label: "Flow (imperial GPH → L/h)", toMetric: (v) => v * 4.54609, fmt: (v) => `${smartRound(v)}\u00A0L/h`, rate: "1 imp GPH = 4.546 L/h", surfaces: /^(?!.*u\.?s)/i },
     ] },
-    { name: "sqft", pattern: "(?:sq\\.?\\s*ft\\.?|square\\s+feet|square\\s+foot|ft²)", variants: [
+    { name: "sqft", pattern: "(?:sq\\.?\\s*ft\\.?|square\\s+feet|square\\s+foot|ft(?:²|\\^?2))", variants: [
       { id: "sqft", label: "Area (sq ft → m²)", toMetric: (v) => v * 0.09290304, fmt: (v) => fmtScale("Area", v), rate: "1 sq ft = 0.0929 m²" },
     ] },
-    { name: "sqmi", pattern: "(?:sq\\.?\\s*mi\\.?|square\\s+miles?|mi²)", variants: [
+    { name: "sqyd", pattern: "(?:sq\\.?\\s*yds?\\.?|square\\s+yards?|yds?(?:²|\\^?2))", variants: [
+      { id: "sqyd", label: "Area (sq yd → m²)", toMetric: (v) => v * 0.83612736, fmt: (v) => fmtScale("Area", v), rate: "1 sq yd = 0.8361 m²" },
+    ] },
+    { name: "sqmi", pattern: "(?:sq\\.?\\s*mi\\.?|square\\s+miles?|mi(?:²|\\^?2))", variants: [
       { id: "sqmi", label: "Area (sq mi → km²)", toMetric: (v) => v * 2.589988, fmt: (v) => fmtScale("Area", v*1e6), rate: "1 sq mi = 2.59 km²" },
     ] },
     { name: "cuin", pattern: "(?:cubic\\s+inch(?:es)?|cu\\.?\\s*in\\.?|in³|in\\^?3)", variants: [
@@ -732,7 +759,9 @@
   // ("36\"W x 18\"H", "36\"L x 18\"W x 4\"D"), which a plain word boundary
   // rejects. The letter is only looked at, never consumed, so it stays on the
   // page and the result reads "91.4 cm W x 45.7 cm H".
-  const AXIS_TAIL = "(?:(?![\\w°])|(?=[WHDL](?![A-Za-z0-9])))";
+  // A raised 2 or 3 after a unit makes it an area or a volume, so "10 yd²" must
+  // never fall back to plain yards.
+  const AXIS_TAIL = "(?:(?![\\w°²³^])|(?=[WHDL](?![A-Za-z0-9])))";
   const UNIT_RE = new RegExp(QTY_START + "(" + SIGN + "?" + QTY + ")\\s*(" + UNIT_ALT + ")" + AXIS_TAIL, "gi");
   // "5-10 miles", "5 to 10 miles", "between 5 and 10 miles", "20-30\u00B0F": two
   // numbers sharing the unit after the second one.
@@ -747,10 +776,10 @@
   // full unit words, since "5 by 3 in the box" is ordinary English.
   const DIM_UNIT_ALT = "in|inch|inches|in\\.|″|ft|feet|foot|ft\\.|′|yd|yds?|yards?|yd\\.";
   const DIM_RE_X = new RegExp(
-    QTY_START + "(" + QTY + "(?:\\s*[x×]\\s*" + QTY + ")+)\\s*(" + DIM_UNIT_ALT + ")(?![\\w°])", "gi"
+    QTY_START + "(" + QTY + "(?:\\s*[x×]\\s*" + QTY + ")+)\\s*(" + DIM_UNIT_ALT + ")(?![\\w°²³^])", "gi"
   );
   const DIM_RE_BY = new RegExp(
-    QTY_START + "(" + QTY + "(?:\\s*by\\s*" + QTY + ")+)\\s*(" + UNIT_ALT + ")(?![\\w°])", "gi"
+    QTY_START + "(" + QTY + "(?:\\s*by\\s*" + QTY + ")+)\\s*(" + UNIT_ALT + ")(?![\\w°²³^])", "gi"
   );
   const DIM_UNITS = [
     { re: /^(?:in|inch|inches|in\.|[″"])$/i, name: "inches" },
@@ -769,6 +798,31 @@
     QTY_START + "(\\d+(?:\\.\\d+)?)\\s*[′']\\s*-?\\s*(" + QTY + ")\\s*[″\"](?![\\w°])",
     "gi"
   );
+
+  // Minutes and seconds of an angle ("40\u00B0 26' 46\"") use the same marks as
+  // feet and inches.
+  function afterDegrees(text, start) {
+    return /[\u00B0\u00BA]\s*(?:\d+(?:\.\d+)?\s*['\u2032]\s*)?$/.test(text.slice(Math.max(0, start - 16), start));
+  }
+  // Whether the straight quote at `i` closes a quotation ("I am 25") rather than
+  // marking inches or feet. It does when a quotation is open before it and no
+  // later quote is left to close that one ("it is 25" wide").
+  function closesQuote(text, i) {
+    const q = text[i];
+    const counts = (k) => text[k] === q &&
+      !(q === "'" && /\p{L}/u.test(text[k - 1] || "") && /\p{L}/u.test(text[k + 1] || "")); // apostrophe
+    const opens = (k) => (k === 0 || /[\s([{=]/.test(text[k - 1])) && /\S/.test(text[k + 1] || "");
+    let open = false;
+    for (let k = 0; k < i; k++) if (counts(k)) open = opens(k);
+    if (!open) return false;
+    for (let k = i + 1; k < text.length; k++) if (counts(k)) return opens(k);
+    return true;
+  }
+  // Whether the unit sign ending at `end` is really a quote or an angle.
+  function notAMark(text, start, end, unitText) {
+    if (!/^['"\u2032\u2033]$/.test(unitText)) return false;
+    return afterDegrees(text, start) || (/['"]/.test(unitText) && closesQuote(text, end - 1));
+  }
 
   function findUnit(unitText) {
     for (const { unit, re } of UNIT_RES) if (re.test(unitText.trim())) return unit;
@@ -1254,20 +1308,29 @@
     let s;
     try { s = entry.fmt(entry.toMetric(1)); }
     finally { settings.decimalPlaces = saved; exactFormat = savedExact; }
-    const m = /^(-?[\d.,]+)\u00A0?(.+)$/.exec(s || "");
-    if (!m) return null;
-    const num = parseFloat(m[1].replace(/,/g, ""));
-    const info = symInfo(m[2].trim());
+    const at = String(s || "").indexOf("\u00A0");
+    if (at < 0) return null;
+    const num = parseShown(s.slice(0, at));
+    const info = symInfo(s.slice(at + 1).trim());
     return info ? { cat: info.cat, base1: num * info.factor } : null;
   }
   function groupInt(s, sep) { return sep ? s.replace(/\B(?=(\d{3})+(?!\d))/g, sep) : s; }
+  // The decimal sign that goes with the digit grouping: with "." between
+  // thousands, "4.828" would read as 4828, so the decimal sign becomes a comma.
+  function decimalSign(sep) { return sep === "." ? "," : "."; }
+  // Read back a number written by fmtNum().
+  function parseShown(s) {
+    const sep = settings.thousandsSeparator != null ? settings.thousandsSeparator : ",";
+    const plain = sep ? String(s).split(sep).join("") : String(s);
+    return parseFloat(plain.replace(decimalSign(sep), "."));
+  }
   function fmtNum(v, maxDec, sep) {
-    const neg = v < 0;
     let s = Math.abs(v).toFixed(maxDec);
+    const neg = v < 0 && Number(s) !== 0;
     if (s.indexOf(".") >= 0) s = s.replace(/0+$/, "").replace(/\.$/, "");
     const parts = s.split(".");
     parts[0] = groupInt(parts[0], sep);
-    return (neg ? "-" : "") + (parts[1] ? parts[0] + "." + parts[1] : parts[0]);
+    return (neg ? "-" : "") + (parts[1] ? parts[0] + decimalSign(sep) + parts[1] : parts[0]);
   }
   // How many decimals to actually print. A tenth only earns its place while the
   // value is small: from two integer digits up it is worth under a percent, and
@@ -1343,7 +1406,7 @@
 
   function round(v, d) {
     const f = Math.pow(10, d);
-    return (Math.round(v * f) / f + 0).toLocaleString("en-US"); // + 0 turns -0 into 0
+    return fmtNum(Math.round(v * f) / f, d, settings.thousandsSeparator != null ? settings.thousandsSeparator : ",");
   }
   function smartRound(v) {
     const a = Math.abs(v);
@@ -1757,6 +1820,7 @@
     const a = parseQuantity(aSrc), b = parseQuantity(bSrc);
     if (!isFinite(a) || !isFinite(b) || (degree && !temp)) return null;
     if (!startOk(text, m.index) || afterCurrency(text, m.index)) return null;
+    if (notAMark(text, m.index, m.index + full.length, unitText)) return null;
     const before = text.slice(0, m.index);
     const word = sepSrc.trim().toLowerCase();
     const dash = !/[a-z]/.test(word);
@@ -1819,6 +1883,7 @@
       }
       if (value < 0 && !unit.allowNegative) continue;
       const end = m.index + m[0].length;
+      if (notAMark(text, start, end, unitText)) continue;
       out.push({ start, end, full: text.slice(start, end), kind: "unit", value, unit, unitText: (unitText || "").trim() });
     }
 
@@ -1839,7 +1904,7 @@
       const full = m[0];
       const ft = parseFloat(m[1]);
       const ins = parseQuantity(m[2]);
-      if (!isFinite(ft) || !isFinite(ins) || !startOk(text, m.index)) {
+      if (!isFinite(ft) || !isFinite(ins) || !startOk(text, m.index) || afterDegrees(text, m.index)) {
         HEIGHT_RE.lastIndex = m.index + 1;
         continue;
       }
@@ -1860,7 +1925,8 @@
         const unit = findDimUnit(unitText);
         if (!unit) continue;
         const values = m[1].split(SEP).map(parseQuantity);
-        if (values.length < 2 || values.some((v) => !isFinite(v)) || !startOk(text, m.index)) {
+        if (values.length < 2 || values.some((v) => !isFinite(v)) || !startOk(text, m.index) ||
+            notAMark(text, m.index, m.index + full.length, unitText)) {
           DIM_RE.lastIndex = m.index + 1;
           continue;
         }
@@ -1968,7 +2034,7 @@
     const idx = disp.indexOf("\u00A0");
     if (idx < 0 || base === 0) return v.rate;
     const unitLabel = disp.slice(idx + 1);
-    const dispNum = parseFloat(disp.slice(0, idx).replace(/,/g, ""));
+    const dispNum = parseShown(disp.slice(0, idx));
     if (!isFinite(dispNum)) return v.rate;
     let factor = dispNum / base; // displayed unit per base unit
     if (!(factor > 0)) return v.rate;
@@ -2008,8 +2074,8 @@
   // Re-detect persisted "convert as" surfaces the regex engine does not find on
   // its own, so those corrections survive a reload. Only the anchored occurrence
   // is matched; surfaces already covered by a regex candidate are left alone
-  // (filterCandidates applies the forced unit to those via forceUnitMatch).
-  function appendForcedUnitCandidates(text, candidates) {
+  // (filterCandidates applies the forced unit to those).
+  function appendForcedUnitCandidates(text, candidates, map) {
     const recs = bucket(false).forceUnit;
     if (!recs.length) return;
     for (const rec of recs) {
@@ -2021,29 +2087,31 @@
         const full = m[0];
         if (!full) { re.lastIndex++; continue; }
         const start = m.index, end = m.index + full.length;
-        if (!occMatches(rec, rec.surface, text, start, end)) continue; // different occurrence
+        if (!occMatches(rec, rec.surface, sidesOf(map, start, end))) continue; // different occurrence
         if (candidates.some((c) => c.start < end && c.end > start)) continue; // already detected
-        const unit = UNITS.find((u) => u.variants.some((v) => v.id === rec.unitId));
-        if (!unit) continue;
-        const nm = full.match(/-?\d[\d,]*(?:\.\d+)?/);
-        if (!nm) continue;
-        const value = parseFloat(nm[0].replace(/,/g, ""));
-        if (!isFinite(value)) continue;
-        candidates.push({ start, end, full, kind: "unit", value, unit, unitText: full, forceUnitId: rec.unitId });
+        // Most units are only in the picker, never detected (cups, knots, psi).
+        const unit = UNITS.find((u) => u.variants.some((v) => v.id === rec.unitId)) ||
+          (REG_BY_ID[rec.unitId] && { name: rec.unitId, variants: [REG_BY_ID[rec.unitId]] });
+        const read = readUnit(full);
+        if (!unit || !read) continue;
+        candidates.push({ ...read, start, end, full, kind: "unit", unit, unitText: full, forceUnitId: rec.unitId });
       }
     }
   }
 
   // Apply settings + user corrections to the raw candidate list.
-  function filterCandidates(text, candidates) {
+  function filterCandidates(candidates, map) {
+    const rulesHere = bucket(false);
     let list = candidates.filter((c) => {
       const surface = norm(c.full);
-      if (blockMatch(surface, text, c.start, c.end)) return false; // user marked this occurrence not-a-conversion
+      const sides = sidesOf(map, c.start, c.end);
+      const match = (r) => occMatches(r, surface, sides);
+      if (rulesHere.block.some(match)) return false; // user marked this occurrence not-a-conversion
       if (c.kind === "price") {
-        c.forced = c.forced || forcePriceMatch(surface, text, c.start, c.end);
+        c.forced = c.forced || rulesHere.forcePrice.some(match);
         if (!settings.priceRounding && !c.forced) return false;
       } else if (!c.forceUnitId) {
-        c.forceUnitId = forceUnitMatch(surface, text, c.start, c.end) || null;
+        c.forceUnitId = (rulesHere.forceUnit.find(match) || {}).unitId || null;
       }
       return true;
     });
@@ -2233,8 +2301,8 @@
     let chosen = [];
     if (hasDigit) {
       const candidates = proposeSpans(text);
-      appendForcedUnitCandidates(text, candidates);
-      chosen = filterCandidates(text, candidates);
+      appendForcedUnitCandidates(text, candidates, map);
+      chosen = filterCandidates(candidates, map);
     }
     if (!chosen.length && !words.length) return;
     chosen = chosen.concat(words);
@@ -2294,18 +2362,42 @@
     return snap;
   }
 
-  function inlineDescendantStyles(container) {
-    if (!container || !container.querySelectorAll || !window.getComputedStyle) return;
-    container.querySelectorAll("*").forEach((el) => {
-      let cs;
-      try { cs = window.getComputedStyle(el); } catch (e) { return; }
-      if (!cs) return;
-      for (const p of STYLE_PROPS) if (cs[p] && !el.style[p]) el.style[p] = cs[p];
-      if (cs.verticalAlign && !el.style.verticalAlign) el.style.verticalAlign = cs.verticalAlign;
-      if (cs.textDecorationLine && cs.textDecorationLine !== "none" && !el.style.textDecoration) {
-        el.style.textDecoration = cs.textDecorationLine;
-      }
-    });
+  // Extract a range, and remember how each element in it looked on the page. The
+  // looks are only for the panel's copy of the original: writing them onto the
+  // page's own elements would override its styling for good.
+  function extractWithLooks(range) {
+    const looks = [];
+    const ca = range.commonAncestorContainer;
+    if (ca.nodeType === Node.ELEMENT_NODE && window.getComputedStyle) {
+      ca.querySelectorAll("*").forEach((el) => {
+        if (!range.intersectsNode(el)) return;
+        const cs = window.getComputedStyle(el);
+        const look = {};
+        for (const p of STYLE_PROPS) if (cs[p]) look[p] = cs[p];
+        if (cs.verticalAlign) look.verticalAlign = cs.verticalAlign;
+        if (cs.textDecorationLine && cs.textDecorationLine !== "none") look.textDecoration = cs.textDecorationLine;
+        looks.push(look);
+      });
+    }
+    return { frag: range.extractContents(), looks };
+  }
+  const originalLooks = new WeakMap();
+  // Keep a conversion's original markup, when it holds any (a link, bold, a
+  // raised number), so revert can put it back and the panel can show it.
+  function keepOriginal(span, frag, looks) {
+    if (!frag.querySelector || !frag.querySelector("*")) return;
+    span.classList.add("mg-rich");
+    originalContent.set(span, frag);
+    originalLooks.set(span, looks);
+  }
+  // A copy of the kept original, looking as it did on the page.
+  function originalCopy(span) {
+    const copy = originalContent.get(span).cloneNode(true);
+    const els = copy.querySelectorAll("*");
+    const looks = originalLooks.get(span) || [];
+    // Same elements in the same order, unless the page changed them meanwhile.
+    if (els.length === looks.length) els.forEach((el, i) => Object.assign(el.style, looks[i]));
+    return copy;
   }
 
   function replaceRange(map, c) {
@@ -2321,12 +2413,7 @@
     }
     // Capture styling while the nodes are still live and in the document.
     const ctxStyle = snapshotStyle(map[s][0].parentElement);
-    // Inline computed styles onto the live elements about to be extracted, so
-    // the extracted clones (sup, links, sized text) keep their appearance.
-    const ca = range.commonAncestorContainer;
-    if (ca && ca.nodeType === Node.ELEMENT_NODE) inlineDescendantStyles(ca);
-
-    const frag = range.extractContents(); // the original rich content
+    const { frag, looks } = extractWithLooks(range); // the original rich content
     const span = makeMark(c);
     // If the original held any element (a link, bold, etc.), mark it so the
     // underline differs and the panel knows there is hidden formatting.
@@ -2335,10 +2422,7 @@
     // panel, so retaining a fragment for them only wastes memory.
     // c.plain: the caller knows the original carries no meaning worth keeping
     // (a split price is only nested spans), so revert rebuilds it from text.
-    if (!c.plain && frag.querySelector && frag.querySelector("*")) {
-      span.classList.add("mg-rich");
-      originalContent.set(span, frag);
-    }
+    if (!c.plain) keepOriginal(span, frag, looks);
     if (ctxStyle) originalStyle.set(span, ctxStyle);
     range.insertNode(span);
 
@@ -2619,17 +2703,15 @@
     const v = REG_BY_ID[unitId] || VARIANT_BY_ID[unitId];
     if (!v || typeof v.toMetric !== "function") return false;
     const original = span.getAttribute("data-original") || "";
-    const m = original.match(/-?\d[\d,]*(?:\.\d+)?/);
-    if (!m) return false;
-    const value = parseFloat(m[0].replace(/,/g, ""));
-    if (!isFinite(value)) return false;
+    const read = readUnit(original);
+    if (!read) return false;
     const manage = !deferUndo; // caller (setInterpretation) handles these when deferring
     const rulesBefore = manage ? snapshotRules() : null;
     const prev = manage ? spanState(span) : null;
     const tracked = manage && spanTrain.has(span);
     if (tracked) retractSpanTrain(span); // supersede the hand-made example being changed
     const trainFrom = trainUid;
-    span.textContent = v.fmt(v.toMetric(value));
+    span.textContent = showAs(read, unitId);
     span.setAttribute("data-kind", "unit");
     span.setAttribute("data-variant", unitId);
     span.setAttribute("aria-label", `${span.textContent}, originally ${original}, activate to review`);
@@ -2702,18 +2784,22 @@
         // The leading guard rejects digits glued to a word (the "15" in
         // "iPhone15"), but allows a number after a dimension separator (the "10"
         // in "8x10", "8 x 10", "8.5×11") so dimension lists yield every value.
-        const bareRe = /(?:(?<!\w)|(?<=\d\s{0,3}[x×]\s{0,3}))-?\d{1,3}(?:,\d{3})*(?:\.\d+)?(?:\s*['’′ʹ´ʻ`"”“″]{1,2})?/g;
+        // The unit's own name goes with the number too ("1500 nmi").
+        const names = (variant.aliases || []).filter((a) => /^\w/.test(a))
+          .sort((a, b) => b.length - a.length).map((a) => escapeRe(a) + "s?").join("|");
+        const bareRe = new RegExp("(?:(?<!\\w)|(?<=\\d\\s{0,3}[x×]\\s{0,3}))(-?" + QTY + ")" +
+          "(?:\\s*['’′ʹ´ʻ`\"”“″]{1,2}" + (names ? "|\\s*(?:" + names + ")(?!\\w)" : "") + ")?", "gi");
         let bm;
         const unit = UNITS.find(u => u.variants.some(va => va.id === unitId));
         while ((bm = bareRe.exec(text)) !== null) {
-          const value = parseFloat(bm[0].replace(/,/g, ""));
-          if (!isFinite(value)) continue;
+          const value = parseQuantity(bm[1]);
+          if (!isFinite(value)) { bareRe.lastIndex = bm.index + 1; continue; }
           candidates.push({ start: bm.index, end: bm.index + bm[0].length, full: bm[0], kind: "unit", value, unit });
         }
       }
       if (candidates.length < 2) return []; // single value: let the simple path handle it
 
-      for (const c of candidates) c.display = variant.fmt(variant.toMetric(c.value));
+      for (const c of candidates) c.display = showAs(c, unitId);
       candidates.sort((a, b) => a.start - b.start || b.end - a.end);
       const chosen = [];
       let cur = -1;
@@ -2730,15 +2816,10 @@
           r.setEnd(map[c.end - 1][0], map[c.end - 1][1] + 1);
         } catch (err) { continue; }
         const rStyle = snapshotStyle(map[c.start][0].parentElement);
-        const rCa = r.commonAncestorContainer;
-        if (rCa && rCa.nodeType === Node.ELEMENT_NODE) inlineDescendantStyles(rCa);
-        const frag = r.extractContents();
+        const { frag, looks } = extractWithLooks(r);
         const span = makeMark(c);
         span.setAttribute("data-variant", unitId);
-        if (frag.querySelector && frag.querySelector("*")) {
-          span.classList.add("mg-rich");
-          originalContent.set(span, frag);
-        }
+        keepOriginal(span, frag, looks);
         if (rStyle) originalStyle.set(span, rStyle);
         r.insertNode(span);
         cleanupEmptyInline(span.previousSibling, "prev");
@@ -2764,15 +2845,12 @@
 
     // ── Single-value path (original behaviour) ────────────────────────────────
     const selText = range.toString().replace(/\s+/g, " ").trim();
-    const m = selText.match(/-?\d[\d,]*(?:\.\d+)?/);
-    if (!m) return { ok: false, reason: "no_value" };
-    const value = parseFloat(m[0].replace(/,/g, ""));
-    if (!isFinite(value)) return { ok: false, reason: "no_value" };
+    const read = readUnit(selText);
+    if (!read) return { ok: false, reason: "no_value" };
 
-    const disp = variant.fmt(variant.toMetric(value));
+    const disp = showAs(read, unitId);
     const ctxStyle = snapshotStyle(ca.nodeType === Node.ELEMENT_NODE ? ca : ca.parentElement);
-    if (ca.nodeType === Node.ELEMENT_NODE) inlineDescendantStyles(ca);
-    const frag = range.extractContents();
+    const { frag, looks } = extractWithLooks(range);
     const span = document.createElement("span");
     span.className = MARK_CLASS;
     span.textContent = disp;
@@ -2782,10 +2860,7 @@
     span.setAttribute("tabindex", "0");
     span.setAttribute("role", "button");
     span.setAttribute("aria-label", `${disp}, originally ${selText}, activate to review`);
-    if (frag.querySelector && frag.querySelector("*")) {
-      span.classList.add("mg-rich");
-      originalContent.set(span, frag);
-    }
+    keepOriginal(span, frag, looks);
     if (ctxStyle) originalStyle.set(span, ctxStyle);
     range.insertNode(span);
     ensureSpacing(span);
@@ -2856,7 +2931,7 @@
     const shown = rounded === null ? value : rounded;
     const disp = withMark(fmtMoney(shown, info, moneyDecimals(step, shown)), info);
 
-    const frag = range.extractContents();
+    const { frag, looks } = extractWithLooks(range);
     const span = document.createElement("span");
     span.className = MARK_CLASS;
     span.textContent = disp;
@@ -2865,10 +2940,7 @@
     span.setAttribute("tabindex", "0");
     span.setAttribute("role", "button");
     span.setAttribute("aria-label", `${disp}, originally ${priceStr || selText}, activate to review`);
-    if (frag.querySelector && frag.querySelector("*")) {
-      span.classList.add("mg-rich");
-      originalContent.set(span, frag);
-    }
+    keepOriginal(span, frag, looks);
     range.insertNode(span);
     ensureSpacing(span);
 
@@ -3043,9 +3115,27 @@
 
   // Recover {kind, unit, value, symbol, full} from a span's original text,
   // so the panel can show the conversion details and offered variants.
-  function deriveFromOriginal(originalText) {
-    const cands = regexCandidates(originalText.replace(/\s+/g, " ").trim());
-    return cands[0] || null;
+  // The widest reading wins, as it does on the page: 5'10" is one height, not a
+  // stray 10".
+  function deriveFromOriginal(originalText, kind) {
+    const want = kind === "price" ? "price" : "unit";
+    return regexCandidates(originalText.replace(/\s+/g, " ").trim())
+      .filter((c) => c.kind === want)
+      .sort((a, b) => (b.end - b.start) - (a.end - a.start) || a.start - b.start)[0] || null;
+  }
+  // The quantity in a piece of text the user picked: a detected measurement
+  // (with every value of a range or a dimension list), else its first number.
+  function readUnit(text) {
+    const c = deriveFromOriginal(text, "unit");
+    if (c) return c;
+    const q = firstQuantity(text);
+    return q ? { value: q.value } : null;
+  }
+  // That quantity, shown as if its number were in the given unit.
+  function showAs(read, unitId) {
+    if (read.dim) return renderDisplay({ ...read, kind: "unit", forceUnitId: unitId });
+    const v = REG_BY_ID[unitId] || VARIANT_BY_ID[unitId];
+    return v.fmt(v.toMetric(read.value));
   }
 
   // ---------------------------------------------------------------
@@ -3121,7 +3211,7 @@
       box.style.borderColor = isLightColor(snap.color) ? "#3a4250" : "#d0d4dd";
     }
     if (frag) {
-      box.appendChild(frag.cloneNode(true)); // preserves links / formatting
+      box.appendChild(originalCopy(span)); // preserves links / formatting
     } else {
       box.textContent = original;
     }
@@ -3179,10 +3269,10 @@
       return b;
     };
 
-    const c = deriveFromOriginal(original);
+    const c = deriveFromOriginal(original, kind);
     const explicitVariant = span.getAttribute("data-variant");
-    const numMatch = original.match(/-?\d[\d,]*(?:\.\d+)?/);
-    const spanValue = numMatch ? parseFloat(numMatch[0].replace(/,/g, "")) : null;
+    const read = c && c.kind === "unit" ? c : readUnit(original);
+    const spanValue = read ? read.value : null;
 
     if (kind === "word") {
       const wid = span.getAttribute("data-word");
@@ -3263,7 +3353,10 @@
         const extras = hov
           .map((u) => u[0])
           .filter((sym) => sym !== (dispSym ? dispSym.trim() : ""))
-          .map((sym) => renderInScale(bi.cat, bi.base1 * spanValue, sym))
+          .map((sym) => {
+            const each = (read.dimValues || [spanValue]).map((v) => renderInScale(bi.cat, bi.base1 * v, sym));
+            return each.every(Boolean) ? each.join(read.joiner && /[a-z]/.test(read.joiner) ? read.joiner : " × ") : null;
+          })
           .filter(Boolean);
         if (extras.length) addLine("mg-pop-rate", "Also: " + extras.join("  ·  "));
       }
@@ -3611,8 +3704,8 @@
     const applyChoice = opts.apply || ((id) => applyConvertAs(pickerRange, id));
     const currentId = opts.currentId || null;
     const selText = (opts.seedText != null ? opts.seedText : (range ? range.toString() : "")).replace(/\s+/g, " ").trim();
-    const numMatch = selText.match(/-?\d[\d,]*(?:\.\d+)?/);
-    const value = numMatch ? parseFloat(numMatch[0].replace(/,/g, "")) : null;
+    const seedRead = readUnit(selText);
+    const value = seedRead ? seedRead.value : null;
     const priceInfo = parsePriceText(selText);
     // Grouped digits ("149.916") are as good a sign of a price as a currency
     // mark or a cents part, and are how prices are written in currencies whose

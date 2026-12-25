@@ -35,7 +35,7 @@ async function installApiStub(page, overrides) {
     const answer = (msg) => {
       if (!msg) return undefined;
       if (msg.type === "mg-shortcut?") return { shortcut: "Ctrl+Alt+M" };
-      if (msg.type === "mg-native-menus?") return { nativeMenus: true };
+      if (msg.type === "mg-native-menus?") return { native: true };
       return undefined;
     };
     window.browser = {

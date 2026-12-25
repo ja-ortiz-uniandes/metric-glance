@@ -41,7 +41,8 @@
   // --- config -------------------------------------------------------------
   // ENDPOINT is the live Worker. CLIENT_SECRET MUST equal the value set on the
   // Worker via `wrangler secret put MG_HMAC_SECRET` (a 32-byte hex string).
-  // Leave it empty in source control; fill it in the build that ships.
+  // It is kept in source on purpose: it ships in the .xpi either way, and the
+  // worker treats it as a filter, not as proof of who is calling.
   const ENDPOINT = "https://mg-collect.metric-glance.workers.dev";
   const CLIENT_SECRET = "8001235cecd03b7c1c1a81176a0dc03a8337f6d5421a9e18cd3877c987cc1b5c";
 
@@ -49,6 +50,7 @@
   const MAX_BODY_BYTES = 250 * 1024; // stay under the worker's 256 KB limit
   const ALARM = "mg-upload";
   const PERIOD_MIN = 60;             // upload sweep cadence
+  const MAX_BATCHES = 10;            // per sweep, so a backlog clears within hours
   const STARTUP_DELAY_MS = 15 * 1000;
 
   // Sharing consent is the Firefox "websiteContent" data-collection permission
@@ -192,64 +194,94 @@
     if (running) return;
     running = true;
     try {
-      if (!CLIENT_SECRET) return; // not configured for this build
-
-      if (!(await hasSharePermission())) return; // consent gate (Firefox websiteContent)
-
-      const installId = await getInstallId();
-      const { mgTraining } = await getLocal({ mgTraining: {} });
-      const all = flatten(mgTraining);
-      if (!all.length) return;
-
-      let batch, resp;
-      for (let limit = MAX_RECORDS; ; limit = Math.floor(batch.count / 2)) {
-        batch = limit >= 1 ? buildBatch(installId, all, limit) : null;
-        if (!batch) return;
-
-        const ts = Math.floor(Date.now() / 1000);
-        const sig = await hmacHex(CLIENT_SECRET, ts + "." + batch.body);
-        try {
-          resp = await fetch(ENDPOINT, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "X-MG-Ts": String(ts),
-              "X-MG-Sig": sig,
-            },
-            body: batch.body,
-          });
-        } catch (e) {
-          return; // network error: keep records, try next cycle
-        }
-        if (resp.status !== 413) break; // too large: try again with half
-      }
-
-      if (resp.status === 429) return; // rate limited: back off, keep records
-
-      let out = null;
-      try { out = await resp.json(); } catch (e) { /* ignore */ }
-      if (!resp.ok || !out || out.ok !== true) {
-        // 4xx config errors (bad_sig, bad_install, ...) and 5xx: do NOT delete.
-        return;
-      }
-
-      // Confirmed receipt -> hard delete the sent batch, race-safely.
-      await deleteConfirmed(batch.keys);
-      // Remaining records (if the queue was larger than one batch) go next tick.
+      for (let i = 0; i < MAX_BATCHES && (await sendBatch()); i++) { /* next batch */ }
+    } catch (e) {
+      /* storage failed: records stay, and the server ignores repeats */
     } finally {
       running = false;
     }
   }
 
+  // This page is unloaded and started again many times an hour, and each start
+  // nudges a sweep. The time of the last one is kept in storage so that a sweep
+  // still only happens once per period.
+  async function runIfDue() {
+    if (!(await hasSharePermission())) return; // so turning sharing on is not held up
+    const { mgUploadAt } = await getLocal({ mgUploadAt: 0 });
+    const since = Date.now() - mgUploadAt;
+    if (since >= 0 && since < PERIOD_MIN * 60000 * 0.9) return;
+    await setLocal({ mgUploadAt: Date.now() });
+    await runCycle();
+  }
+
+  // Send one batch. True when it was stored and more records are waiting.
+  async function sendBatch() {
+    if (!CLIENT_SECRET) return false; // not configured for this build
+
+    if (!(await hasSharePermission())) return false; // consent gate (Firefox websiteContent)
+
+    const installId = await getInstallId();
+    const { mgTraining } = await getLocal({ mgTraining: {} });
+    const all = flatten(mgTraining);
+    if (!all.length) return false;
+
+    let batch, resp;
+    let limit = MAX_RECORDS;
+    for (;;) {
+      batch = limit >= 1 ? buildBatch(installId, all, limit) : null;
+      if (!batch) return false;
+
+      const ts = Math.floor(Date.now() / 1000);
+      const sig = await hmacHex(CLIENT_SECRET, ts + "." + batch.body);
+      try {
+        resp = await fetch(ENDPOINT, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-MG-Ts": String(ts),
+            "X-MG-Sig": sig,
+          },
+          body: batch.body,
+        });
+      } catch (e) {
+        return false; // network error: keep records, try next cycle
+      }
+      if (resp.status === 413) { // too large: try again with half
+        limit = Math.floor(batch.count / 2);
+      } else if (resp.status === 429) {
+        // Daily cap: send what still fits today, if anything, and keep the rest.
+        let room = 0;
+        try { room = Math.floor(Number((await resp.json()).room)) || 0; } catch (e) { /* no room given */ }
+        if (room < 1 || room >= batch.count) return false;
+        limit = room;
+      } else break;
+    }
+
+    let out = null;
+    try { out = await resp.json(); } catch (e) { /* ignore */ }
+    if (!resp.ok || !out || out.ok !== true) {
+      // 4xx config errors (bad_sig, bad_install, ...) and 5xx: do NOT delete.
+      return false;
+    }
+
+    // Confirmed receipt -> hard delete the sent batch, race-safely.
+    await deleteConfirmed(batch.keys);
+    return all.length > batch.count;
+  }
+
   // --- scheduling ---------------------------------------------------------
   if (ext.alarms && ext.alarms.create) {
-    ext.alarms.create(ALARM, { delayInMinutes: 1, periodInMinutes: PERIOD_MIN });
+    // Creating an alarm that exists restarts its countdown, and this code runs
+    // on every start of the page, so only create it when it is missing.
+    Promise.resolve(ext.alarms.get(ALARM)).then((a) => {
+      if (!a) ext.alarms.create(ALARM, { delayInMinutes: PERIOD_MIN, periodInMinutes: PERIOD_MIN });
+    });
     if (ext.alarms.onAlarm) {
-      ext.alarms.onAlarm.addListener((a) => { if (a && a.name === ALARM) runCycle(); });
+      ext.alarms.onAlarm.addListener((a) => { if (a && a.name === ALARM) runIfDue(); });
     }
   }
   // A nudge shortly after the background script wakes (non-persistent page).
-  setTimeout(runCycle, STARTUP_DELAY_MS);
+  setTimeout(runIfDue, STARTUP_DELAY_MS);
 
   // Mirror the websiteContent permission into shareData: on every background
   // wake (covers toggles made while the page was unloaded) and live whenever
