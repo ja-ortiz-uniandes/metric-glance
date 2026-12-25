@@ -327,3 +327,58 @@ development tooling (the collect/ backend and train/ pipeline) was refreshed
 to recent dependency versions, each at least a week old, and the extension
 version was bumped. The extension's behavior is unchanged, and there is no
 change to what data is collected or how it is shared.
+
+## v0.49.0
+
+A large round of fixes from a full review of the project. Numbers and prices that used to be misread now come out right, corrections stay where you put them, and training examples are no longer lost on the way to storage or to the server.
+
+### Reading numbers
+
+- Fractions and leading decimal points are read as such: 3/4 inch is 1.9 cm, 1-1/2 inch is 3.8 cm, .5 inch is 1.3 cm, and 8 1/2 x 11 inches converts as a pair. Before, only the last digits were converted ("3/ 10 cm").
+- Both ends of a range convert: 5-10 miles is 8-16 km, and 20-30°F is -6.7 to -1.1 °C.
+- A temperature written with a typographic minus sign keeps its sign: −40 °F is -40 °C.
+- Closing quotes and the minutes and seconds of an angle are no longer taken for inches and feet, so "I am 25" stays as written.
+- Square yards convert as an area, and a unit followed by ² is never treated as a length.
+
+### Choice of unit
+
+- An accurate unit now wins over a short one. 13 acres and 35 acres both used to read "0.1 km²"; they are now 5.3 ha and 14 ha.
+- Large areas can use hectares, large weights use tonnes, and distances stop at kilometres instead of moving on to megametres.
+- When dots group the thousands, decimals are written with a comma, so 4.828 can only mean four thousand.
+
+### Prices
+
+- Raised or separate cents are read as cents: $12 with a small 99 beside it is $12.99, not $1299.
+- A price no longer absorbs the next number on the page ("$19" beside "640 reviews"). Where there is no telling whether two numbers belong together, as in "$12 640 sold", both are left alone.
+- Amounts such as "$1.5 million" and "$3.5M" are left as written instead of being rounded to the next whole number.
+
+### Corrections
+
+- A value marked as incorrect stays that way next to other conversions, under a heading, and after a reload.
+- "Convert as" now lasts for units that are only in the picker, such as cups, knots and psi, and reads fractions and ranges the way automatic conversion does.
+- The panel describes a height such as 5'10" as one length.
+- Undo takes back one change only. It could also remove older training examples, and corrections made on other sites since.
+
+### The page itself
+
+- Text inside SVG charts and drawings is left alone. Converting it made the label disappear.
+- Converting a value no longer changes the styling of the text around it.
+
+### Training data and background work
+
+- Examples saved by several tabs at once no longer overwrite each other.
+- Uploads of text in scripts such as Japanese no longer get stuck for being too large. Near the daily limit, the add-on sends what still fits and keeps the rest, instead of losing it.
+- The hourly upload and the daily privacy policy check run on schedule. They were running about once a minute while the browser was in use.
+- The switches on the welcome page work from the keyboard, including the one for sharing data.
+
+### Privacy policy
+
+- The policy text was corrected, so you will see a notice that it changed. It now says that the random install ID is created at the first upload rather than at install, and that records already sent stay on the server, stored with that ID, until they are deleted. What is collected and how it is used has not changed.
+
+### For maintainers
+
+- `mg-training-store.js` is now the only writer of the training data. See "Gotchas" in `CLAUDE.md`.
+- The test suite grew from 28 to 130 tests and now covers undo, corrections, the training store, the uploader and the Worker.
+- `web-ext` is pinned in the release and maintenance workflows.
+
+**Full Changelog**: https://github.com/ja-ortiz-uniandes/metric-glance/compare/v0.48.3...v0.49.0
