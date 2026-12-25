@@ -304,6 +304,7 @@ When enough labeled data exists (hundreds to low thousands of corrected examples
 - **Inline scripts are blocked** by the extension CSP. All JS must be in external `.js` files referenced via `<script src="...">`. This is why `welcome.js` is a separate file.
 - **Non-persistent background page** (`"persistent": false`). The background page can be unloaded between events. Do not rely on in-memory state across alarm firings.
 - **`browser.storage.local` has no transactions**. Two contexts that read, change and write the same key overwrite each other. Never write `mgTraining` directly: go through `mg-training-store.js` (`update()` in the background, `mg-training-*` messages elsewhere). `mgRules` is written per host, on top of a fresh read.
+- **Do not measure the page between changes to it** (`getBoundingClientRect` and the like): each time, the browser has to lay the page out again. `onIntersect()` in `converter.js` reads every block first and changes the page afterwards.
 - **`window.close()` does not work** for tabs opened via `tabs.create`. Use `tabs.query({ active: true, currentWindow: true })` + `tabs.remove()` instead, or just show a "you can close this" message.
 - The `collect/` and `test/` directories each have their own `.gitignore` that re-includes `package.json` and `package-lock.json` (the root `.gitignore` would otherwise exclude them, since the extension itself has no build step).
 - LF->CRLF git warnings on Windows are harmless; do not add `.gitattributes` to suppress them without checking the team's preference first.

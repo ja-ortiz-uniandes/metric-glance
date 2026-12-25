@@ -38,3 +38,12 @@ test("keeps corrections made elsewhere since", async ({ page }) => {
   await page.keyboard.press("Control+z");
   await expect.poll(async () => Object.keys((await stored(page, "mgRules")).hosts)).toEqual(["other.com"]);
 });
+
+test("gives a split price back its markup inside a block that has text of its own", async ({ page }) => {
+  const price = '<span id="t"><span class="a-offscreen">$12.77</span><span aria-hidden="true"><span>$</span><span>12</span><span>77</span></span></span>';
+  await loadMarkup(page, "<div>Top 5 offers<p>" + price + " each</p></div>");
+  await expect(page.locator("#t " + MARK)).toHaveText("$13");
+  await markIncorrect(page);
+  await expect(page.locator("#t")).toHaveText("$12.77$1277"); // the hidden copy, then the pieces
+  await expect(page.locator("#t span span")).toHaveText(["$", "12", "77"]);
+});

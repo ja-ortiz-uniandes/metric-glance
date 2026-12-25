@@ -2155,15 +2155,21 @@
     return typeof c === "string" ? c : c.baseVal || "";
   }
 
+  // Whether this element itself rules its content out. Enough on a walk down
+  // from an element already known to be fine; anywhere else use isSkippable().
+  function skipsSelf(el) {
+    // Upper-cased because SVG and MathML elements report lowercase names.
+    if (SKIP_TAGS.has(String(el.tagName).toUpperCase())) return true;
+    if (el.isContentEditable) return true;
+    if (el.classList && el.classList.contains(MARK_CLASS)) return true;
+    if (el.hasAttribute && el.hasAttribute(UI_ATTR)) return true;
+    return OFFSCREEN_RE.test(classString(el));
+  }
+  // Whether the node sits in anything that rules it out, at any level.
   function isSkippable(node) {
     let el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
     while (el) {
-      // Upper-cased because SVG and MathML elements report lowercase names.
-      if (SKIP_TAGS.has(String(el.tagName).toUpperCase())) return true;
-      if (el.isContentEditable) return true;
-      if (el.classList && el.classList.contains(MARK_CLASS)) return true;
-      if (el.hasAttribute && el.hasAttribute(UI_ATTR)) return true;
-      if (OFFSCREEN_RE.test(classString(el))) return true;
+      if (skipsSelf(el)) return true;
       el = el.parentElement;
     }
     return false;
@@ -2204,7 +2210,7 @@
 
   function gatherTextNodes(node, out) {
     if (node.nodeType === Node.TEXT_NODE) { out.push(node); return; }
-    if (node.nodeType !== Node.ELEMENT_NODE || isSkippable(node)) return;
+    if (node.nodeType !== Node.ELEMENT_NODE || skipsSelf(node)) return;
     if (node.tagName === "BR") { out.push(node); return; } // emits a space in processRun
     for (const child of node.childNodes) gatherTextNodes(child, out);
   }
@@ -2283,6 +2289,12 @@
     return { text, map };
   }
 
+  // While this is an array, processRun() puts its page changes here instead of
+  // making them. Reading a run can measure where text sits on screen, and doing
+  // that after a change makes the browser lay the page out again, so
+  // onIntersect() reads every run first and makes all the changes afterwards.
+  let heldChanges = null;
+
   // Process one inline run (a list of text nodes / inline elements in order).
   function processRun(runNodes) {
     const tnodes = [];
@@ -2310,7 +2322,11 @@
     // Apply right-to-left so earlier matches' node offsets stay valid after
     // we extract later ones (Range.extractContents splits text nodes).
     chosen.sort((a, b) => b.start - a.start);
-    for (const c of chosen) { replaceRange(map, c); if (c.kind !== "word") maybeLogPositive(c, text); }
+    const change = () => {
+      for (const c of chosen) { replaceRange(map, c); if (c.kind !== "word") maybeLogPositive(c, text); }
+    };
+    if (heldChanges) heldChanges.push(change);
+    else change();
   }
 
   // Optionally record a correct detection as a (positive) training example,
@@ -4619,12 +4635,21 @@
   }
   function onIntersect(entries) {
     if (!started || hostDisabled()) return;
+    const blocks = new Set(); // a block can be reported twice in one call
     for (const e of entries) {
       if (!e.isIntersecting) continue;
       const el = e.target;
       if (io) io.unobserve(el);
-      if (el.isConnected && !isSkippable(el)) scanShallow(el);
+      if (el.isConnected && !isSkippable(el)) blocks.add(el);
     }
+    const changes = heldChanges = [];
+    try {
+      for (const el of blocks) scanRunsShallow(el);
+    } finally {
+      heldChanges = null;
+    }
+    for (const change of changes) change();
+    for (const el of blocks) scanSplitPrices(el);
   }
 
   // A block "owns a run" when it directly holds a number (or, when word
@@ -4639,7 +4664,7 @@
         if (node.nodeValue && wantsScan(node.nodeValue)) return true;
       } else if (node.nodeType === Node.ELEMENT_NODE &&
                  (node.tagName === "BR" || isInlineEl(node))) {
-        if (!isSkippable(node) && wantsScan(node.textContent || "")) return true;
+        if (!skipsSelf(node) && wantsScan(node.textContent || "")) return true;
       }
     }
     return false;
@@ -4653,7 +4678,7 @@
   function walkBlocks(el) {
     observeBlock(el);
     for (const child of el.children) {
-      if (child.nodeType === Node.ELEMENT_NODE && !isInlineEl(child) && !isSkippable(child)) {
+      if (child.nodeType === Node.ELEMENT_NODE && !isInlineEl(child) && !skipsSelf(child)) {
         walkBlocks(child);
       }
     }
@@ -4667,16 +4692,12 @@
     for (const child of children) {
       if (child.nodeType === Node.TEXT_NODE) run.push(child);
       else if (child.nodeType === Node.ELEMENT_NODE) {
-        if (isSkippable(child)) flush();
+        if (skipsSelf(child)) flush();
         else if (child.tagName === "BR" || isInlineEl(child)) run.push(child);
         else flush(); // child block: handled by its own observation
       }
     }
     flush();
-  }
-  function scanShallow(block) {
-    scanRunsShallow(block);
-    scanSplitPrices(block);
   }
   // Entry point in place of scan(): observe run-owning blocks under root (or,
   // without IntersectionObserver, fall back to an eager full scan).
