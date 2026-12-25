@@ -6,6 +6,8 @@ const { loadMarkup, MARK } = require("../helpers");
 
 const stored = (page, key) => page.evaluate((k) => browser.storage.local.get({ [k]: null }).then((r) => r[k]), key);
 
+const corrected = (page) => page.evaluate(() => mgTrainingStore.read().then((s) => s.corrected));
+
 async function markIncorrect(page) {
   await page.locator("#t " + MARK).click();
   await page.getByText("Mark as incorrect").click();
@@ -19,10 +21,10 @@ test("keeps older training records", async ({ page }) => {
     store: true, settings: { mgTraining: { corrected: [...old, legacy], seen: [], auto: [] } },
   });
   await markIncorrect(page);
-  await expect.poll(async () => (await stored(page, "mgTraining")).corrected.length).toBe(5);
+  await expect.poll(async () => (await corrected(page)).length).toBe(5);
   await page.keyboard.press("Control+z");
   // The undone "not a conversion" goes; the restored conversion logs as auto.
-  await expect.poll(async () => (await stored(page, "mgTraining")).corrected.map((r) => r.span))
+  await expect.poll(async () => (await corrected(page)).map((r) => r.span))
     .toEqual(["old 1", "old 2", "old 3", "no page id"]);
 });
 

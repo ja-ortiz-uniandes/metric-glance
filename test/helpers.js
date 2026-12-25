@@ -50,7 +50,10 @@ async function installApiStub(page, overrides) {
             Object.assign(stored, obj);
             return Promise.resolve();
           },
-          remove() { return Promise.resolve(); },
+          remove(keys) {
+            for (const k of [].concat(keys)) delete stored[k];
+            return Promise.resolve();
+          },
         },
         onChanged: { addListener() {} },
       },

@@ -14,7 +14,7 @@
  *   opts in this script is completely inert and nothing leaves the device.
  *
  * Race safety (no transactions in browser.storage.local):
- *   Every change to mgTraining goes through the queue in mg-training-store.js,
+ *   Every change to the examples goes through the queue in mg-training-store.js,
  *   which re-reads storage for each one. So after {ok:true} the uploaded
  *   records are removed as a set difference from whatever is stored by then,
  *   and records logged during the upload survive.
@@ -142,12 +142,6 @@
     };
   }
 
-  function flatten(store) {
-    if (Array.isArray(store)) return store.slice(); // legacy flat format
-    if (!store || typeof store !== "object") return [];
-    return [].concat(store.corrected || [], store.seen || [], store.auto || []);
-  }
-
   // --- install id ---------------------------------------------------------
   async function getInstallId() {
     const { mgInstallId } = await getLocal({ mgInstallId: null });
@@ -182,10 +176,7 @@
 
   // Remove confirmed records from the store as it is now.
   function deleteConfirmed(keys) {
-    return self.mgTrainingStore.update((store) => {
-      for (const t of ["corrected", "seen", "auto"]) store[t] = store[t].filter((r) => !keys.has(recKey(r)));
-      return store;
-    });
+    return self.mgTrainingStore.remove((r) => keys.has(recKey(r)));
   }
 
   // --- one upload cycle ---------------------------------------------------
@@ -221,8 +212,8 @@
     if (!(await hasSharePermission())) return false; // consent gate (Firefox websiteContent)
 
     const installId = await getInstallId();
-    const { mgTraining } = await getLocal({ mgTraining: {} });
-    const all = flatten(mgTraining);
+    const { corrected, seen, auto } = await self.mgTrainingStore.read();
+    const all = [].concat(corrected, seen, auto);
     if (!all.length) return false;
 
     let batch, resp;

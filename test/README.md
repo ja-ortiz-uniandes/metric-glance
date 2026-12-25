@@ -41,9 +41,9 @@ buys us is real layout, which is the only way to test `elementFromPoint` and
 
 ## What is not covered
 
-`manifest.json`, `background.js`, `mg-privacy-watch.js`, the
-options and welcome pages, and anything about the packaged `.xpi`. Those still
-need a manual run: load `extension/manifest.json` via
+`manifest.json`, `background.js`, `mg-privacy-watch.js`, the welcome page, the
+options page apart from its training-data section (`options.spec.js`), and
+anything about the packaged `.xpi`. Those still need a manual run: load `extension/manifest.json` via
 `about:debugging#/runtime/this-firefox` and use `docs/index.html`.
 
 ## Adding a case

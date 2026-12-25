@@ -413,7 +413,7 @@
   // (so it can be turned into BIO tags). "not_a_conversion" examples are the
   // negative labels; "interpretation:<id>" records which reading was correct.
   // Buffer records in memory and hand them to the background store in batches.
-  // Only mg-training-store.js writes mgTraining: this script runs in every tab
+  // Only mg-training-store.js writes the examples: this script runs in every tab
   // at once, and separate read-then-write cycles would overwrite each other.
   let pendingLog = [];
   let flushTimer = null;
@@ -444,7 +444,8 @@
     if (!storage || !pendingLog.length) return;
     const batch = pendingLog;
     pendingLog = [];
-    sendToStore({ type: "mg-training-append", records: batch }).then((ok) => {
+    const repeat = batch.some((r) => flushTries.has(r)); // some were sent before
+    sendToStore({ type: "mg-training-append", records: batch, repeat }).then((ok) => {
       if (ok) return;
       // Not confirmed: keep the records and try again, minus anything undone in
       // the meantime. The store ignores repeats, so a lost reply is harmless.

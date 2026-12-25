@@ -41,8 +41,9 @@ extension/          The only thing packaged into the .xpi
                     picker, corrections, training-data logging
   background.js     Desktop right-click menu, keyboard command, onInstalled handler,
                     toolbar-button badge sync, per-site disable-list helpers
-  mg-training-store.js  Background: the only writer of mgTraining, one queue for
-                    every tab, the options page and the uploader
+  mg-training-store.js  Background: the only code that reads or writes the saved
+                    examples, one queue for every tab, the options page and
+                    the uploader
   mg-uploader.js    Background uploader: signs and POSTs training records to backend
   mg-privacy-watch.js  Background watcher: polls the published privacy policy and
                     notifies the user when its version marker changes
@@ -76,7 +77,7 @@ docs/               Live demo/test page published via GitHub Pages from /docs
 
 ### How training data flows
 
-1. `converter.js` logs labeled examples by sending them to `mg-training-store.js` (background), which keeps them in `browser.storage.local` under the key `mgTraining`, structured as `{ corrected: [], seen: [], auto: [] }`.
+1. `converter.js` logs labeled examples by sending them to `mg-training-store.js` (background), which keeps them in `browser.storage.local` in pieces of up to 50 records (`mgTraining:<id>`), listed per tier in `mgTrainingIndex`. `mgTrainingStore.read()` puts them together as `{ corrected: [], seen: [], auto: [] }`. Up to v0.49.0 they were all under one key, `mgTraining`; the store moves that over the first time it runs.
    - `corrected` tier: always logged. Every user action (convert-as, interpretation, price correction, not-a-conversion) is recorded here unconditionally.
    - `seen` tier: logged only when `settings.logSamples === true`. Records entries the user hovered but did not correct.
    - `auto` tier: logged only when `settings.logSamples === true`. A random sample (12%) of correct auto-detections, for dataset balance.
@@ -187,9 +188,10 @@ neither engine can load an MV2 extension under Playwright anyway.
 
 **Covered:** detection, DOM rewriting, price rounding, Smart Picker, undo, and
 (in Node, with fake storage and database) the training store, `mg-uploader.js`,
-the Worker, and the schedule of `mg-privacy-watch.js`.
+the Worker, and the schedule of `mg-privacy-watch.js`. On the options page, only
+the training-data section.
 **Not covered, still manual in Firefox:** the manifest, `background.js`,
-the rest of `mg-privacy-watch.js`, the options and welcome pages.
+the rest of `mg-privacy-watch.js` and of the options page, the welcome page.
 
 When fixing a detection or picker bug, add a fixture with the real markup that
 broke and check the test fails before the fix. See `test/README.md`.
@@ -200,7 +202,7 @@ Open the background page console (click Inspect on the Metric Glance row in abou
 
 ```js
 // Check stored training data
-(await browser.storage.local.get({mgTraining:{}})).mgTraining
+await mgTrainingStore.read()
 
 // Force an upload cycle
 await browser.runtime.sendMessage({ type: "mg-upload-now" })
@@ -303,7 +305,8 @@ When enough labeled data exists (hundreds to low thousands of corrected examples
 
 - **Inline scripts are blocked** by the extension CSP. All JS must be in external `.js` files referenced via `<script src="...">`. This is why `welcome.js` is a separate file.
 - **Non-persistent background page** (`"persistent": false`). The background page can be unloaded between events. Do not rely on in-memory state across alarm firings.
-- **`browser.storage.local` has no transactions**. Two contexts that read, change and write the same key overwrite each other. Never write `mgTraining` directly: go through `mg-training-store.js` (`update()` in the background, `mg-training-*` messages elsewhere). `mgRules` is written per host, on top of a fresh read.
+- **`browser.storage.local` has no transactions**. Two contexts that read, change and write the same key overwrite each other. Never read or write the training examples directly: go through `mg-training-store.js` (`mgTrainingStore` in the background, `mg-training-*` messages elsewhere). `mgRules` is written per host, on top of a fresh read.
+- **A stored key is rewritten whole on every change**, and `storage.onChanged` sends its old and new value to every open tab. Do not keep a growing list under one key.
 - **Do not measure the page between changes to it** (`getBoundingClientRect` and the like): each time, the browser has to lay the page out again. `onIntersect()` in `converter.js` reads every block first and changes the page afterwards.
 - **`window.close()` does not work** for tabs opened via `tabs.create`. Use `tabs.query({ active: true, currentWindow: true })` + `tabs.remove()` instead, or just show a "you can close this" message.
 - The `collect/` and `test/` directories each have their own `.gitignore` that re-includes `package.json` and `package-lock.json` (the root `.gitignore` would otherwise exclude them, since the extension itself has no build step).

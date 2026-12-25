@@ -656,19 +656,19 @@
   const $export = document.getElementById("export");
   const $clear = document.getElementById("clear");
 
-  function flatten(store) {
-    if (Array.isArray(store)) return store;
-    if (!store || typeof store !== "object") return [];
-    return [].concat(store.corrected || [], store.seen || [], store.auto || []);
+  // The examples are kept by mg-training-store.js in the background; ask it.
+  function askStore(type) {
+    return api.runtime.sendMessage({ type }).then((r) => (r && r.ok ? r : null), () => null);
   }
 
   function renderCounts() {
-    api.storage.local.get({ mgTraining: {} }).then((res) => {
-      const s = res.mgTraining || {};
-      const corrected = (s.corrected || []).length;
-      const seen = (s.seen || []).length;
-      const auto = (s.auto || []).length;
-      const total = corrected + seen + auto || flatten(s).length;
+    askStore("mg-training-count").then((res) => {
+      if (!res) {
+        $counts.textContent = "The training examples could not be read.";
+        return;
+      }
+      const { corrected, seen, auto } = res.counts;
+      const total = corrected + seen + auto;
       if (!total) {
         $counts.textContent = "No training examples recorded yet.";
         return;
@@ -680,8 +680,12 @@
   }
 
   $export.addEventListener("click", () => {
-    api.storage.local.get({ mgTraining: {} }).then((res) => {
-      const blob = new Blob([JSON.stringify(res.mgTraining || {}, null, 2)], {
+    askStore("mg-training-read").then((res) => {
+      if (!res) {
+        $counts.textContent = "The training examples could not be read.";
+        return;
+      }
+      const blob = new Blob([JSON.stringify(res.store, null, 2)], {
         type: "application/json",
       });
       const url = URL.createObjectURL(blob);
@@ -694,7 +698,7 @@
   });
 
   $clear.addEventListener("click", () => {
-    api.runtime.sendMessage({ type: "mg-training-clear" }).then(renderCounts, renderCounts);
+    askStore("mg-training-clear").then(renderCounts);
   });
 
   renderCounts();
