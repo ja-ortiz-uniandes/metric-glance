@@ -408,3 +408,13 @@ The add-on now does less work on the pages you visit. What gets converted, and w
 - New tests cover the move to the new format, interrupted at each step, the training-data section of the settings page, and the order of measuring and changing a page.
 
 **Full Changelog**: https://github.com/ja-ortiz-uniandes/metric-glance/compare/v0.49.0...v0.49.1
+
+## v0.49.2
+
+### Maintenance
+
+Routine upkeep release to keep the add-on current on its listing. The
+development tooling (the collect/ backend and train/ pipeline) was refreshed
+to recent dependency versions, each at least a week old, and the extension
+version was bumped. The extension's behavior is unchanged, and there is no
+change to what data is collected or how it is shared.
